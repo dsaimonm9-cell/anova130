@@ -1,47 +1,180 @@
-export function hasDistinctPlayableAudioLanguages(tracks: any[]): boolean {
-  const languages = new Set(
-    (Array.isArray(tracks) ? tracks : [])
-      .map((track) => String(track?.lang || track?.language || '').trim().toLowerCase())
-      .filter((language) => language && !['und', 'unknown', 'undefined', 'n/a'].includes(language))
-  );
-  return languages.size >= 2;
+export type AniFlowInventoryCategory = 'sub' | 'dub' | 'multiAudio' | 'raw' | 'embed';
+
+const DUB_LANGUAGES = new Set([
+  'en',
+  'eng',
+  'english',
+  'english dub',
+  'hi',
+  'hin',
+  'hindi',
+  'hindi dub',
+  'bn',
+  'ben',
+  'bengali',
+  'bangla',
+  'ko',
+  'kor',
+  'korean',
+  'ta',
+  'tam',
+  'tamil',
+  'te',
+  'tel',
+  'telugu',
+  'ml',
+  'mal',
+  'malayalam',
+  'mr',
+  'mar',
+  'marathi',
+  'kn',
+  'kan',
+  'kannada',
+  'pa',
+  'pan',
+  'punjabi',
+  'gu',
+  'guj',
+  'gujarati',
+  'es',
+  'spa',
+  'spanish',
+  'latino',
+  'castellano',
+  'pt',
+  'por',
+  'portuguese',
+  'dublado',
+  'fr',
+  'fre',
+  'fra',
+  'french',
+  'de',
+  'ger',
+  'deu',
+  'german',
+  'it',
+  'ita',
+  'italian',
+  'ru',
+  'rus',
+  'russian',
+  'ar',
+  'ara',
+  'arabic',
+  'zh',
+  'chi',
+  'zho',
+  'chinese',
+  'id',
+  'ind',
+  'indonesian',
+  'th',
+  'tha',
+  'thai',
+  'vi',
+  'vie',
+  'vietnamese',
+  'tr',
+  'tur',
+  'turkish',
+  'pl',
+  'pol',
+  'polish',
+  'dub',
+]);
+
+const SUB_LANGUAGES = new Set(['ja', 'jp', 'jpn', 'japanese', 'sub']);
+
+export function aniFlowSeasonMatches(
+  requestedSeason: unknown,
+  sourceSeason: unknown,
+  opts: { canonicalIdMatched?: boolean } = {}
+): boolean {
+  const hasReq = requestedSeason !== undefined && requestedSeason !== null && String(requestedSeason).trim() !== '';
+  const hasSrc = sourceSeason !== undefined && sourceSeason !== null && String(sourceSeason).trim() !== '';
+  const req = hasReq ? Number(requestedSeason) : NaN;
+  const src = hasSrc ? Number(sourceSeason) : NaN;
+
+  if (!Number.isFinite(req) || req < 0) return true;
+
+  // Never treat Season 0 and Season 1+ as interchangeable
+  if (req === 0) {
+    return !Number.isFinite(src) || src === 0;
+  }
+  if (hasSrc && Number.isFinite(src) && src === 0 && req >= 1) {
+    return false;
+  }
+
+  if (Number.isFinite(src) && src > 0) {
+    return Math.trunc(src) === Math.trunc(req);
+  }
+
+  if (Math.trunc(req) === 1) return true;
+  return Boolean(opts.canonicalIdMatched);
 }
 
-export function isMultiAudioSourceEligible(source: any, tracks: any[], verifiedSwitchUrls: string[]): boolean {
-  const url = String(source?.url || source?.streamUrl || source?.embedUrl || '');
-  return Boolean(url && verifiedSwitchUrls.includes(url) && hasDistinctPlayableAudioLanguages(tracks));
-}
+export function aniFlowInventoryCategory(source: any): AniFlowInventoryCategory {
+  if (!source || typeof source !== 'object') return 'embed';
 
+  const explicitCategory = String(source.category || '').trim().toLowerCase();
+  const explicitAudio = String(source.audio || '').trim().toLowerCase();
+  const explicitType = String(source.type || '').trim().toLowerCase();
+  const verifiedLangs = Array.isArray(source.audioLanguages) ? source.audioLanguages : [];
+  const tracks = Array.isArray(source.audioTracks) ? source.audioTracks : [];
+  const firstTrack = tracks[0] || {};
+  const trackLang = String(
+    firstTrack?.lang || firstTrack?.language || firstTrack?.id || source.language || ''
+  )
+    .trim()
+    .toLowerCase();
+  const label = String(source.serverName || source.name || source.server || source.id || '')
+    .trim()
+    .toLowerCase();
 
-export function embedInventoryCategory(server: any): 'sub' | 'dub' | 'embed' {
-  const category = String(server?.category || '').trim().toLowerCase();
-  if (category !== 'embed' && server?.playbackType !== 'iframe') return 'embed';
-  const type = String(server?.type || '').trim().toLowerCase();
-  const lang = String(server?.lang || server?.language || '').trim().toLowerCase();
-  if (type === 'sub' || lang === 'japanese' || lang === 'ja' || lang === 'jpn') return 'sub';
-  if (type === 'dub' && lang && !['unknown', 'undefined', 'und', 'n/a'].includes(lang)) return 'dub';
+  if (explicitCategory === 'raw' || explicitAudio === 'raw' || explicitType === 'raw') {
+    return 'raw';
+  }
+
+  if (
+    explicitCategory === 'multiaudio' ||
+    (source.audioLanguagesVerified === true && verifiedLangs.length >= 2)
+  ) {
+    return 'multiAudio';
+  }
+
+  if (explicitCategory === 'sub') {
+    return 'sub';
+  }
+
+  if (
+    explicitCategory.endsWith('dub') ||
+    explicitAudio === 'dub' ||
+    explicitType === 'dub'
+  ) {
+    return 'dub';
+  }
+
+  if (explicitAudio === 'sub' || explicitType === 'sub') {
+    return 'sub';
+  }
+
+  if (trackLang && DUB_LANGUAGES.has(trackLang)) {
+    return 'dub';
+  }
+
+  if (trackLang && SUB_LANGUAGES.has(trackLang)) {
+    return 'sub';
+  }
+
+  if (/\bdub\b/.test(label) && !/\bsub\b/.test(label)) {
+    return 'dub';
+  }
+
+  if (/\bsub\b/.test(label) && !/\bdub\b/.test(label)) {
+    return 'sub';
+  }
+
   return 'embed';
-}
-
-/** AniFlow multi/audio-track sources stay in Embed until Watch verifies switching. */
-export function aniFlowInventoryCategory(source: any): 'sub' | 'dub' | 'embed' {
-  const audio = String(source?.audio || '').trim().toLowerCase();
-  const type = String(source?.type || '').trim().toLowerCase();
-  const tracks = Array.isArray(source?.audioTracks) ? source.audioTracks : [];
-  if (audio === 'multi' || type === 'multi' || tracks.length > 1) return 'embed';
-  if (audio === 'sub' || type === 'sub') return 'sub';
-  if (audio === 'dub' || type === 'dub') return 'dub';
-  const track = tracks[0] || {};
-  const language = String(track?.lang || track?.language || track?.code || '').trim().toLowerCase();
-  if (['ja', 'jpn', 'japanese'].includes(language)) return 'sub';
-  if (language && !['und', 'unknown', 'n/a'].includes(language)) return 'dub';
-  return 'embed';
-}
-
-/** AniFlow omits season on some records; only infer the default season. */
-export function aniFlowSeasonMatches(requestedSeason: unknown, sourceSeason: unknown): boolean {
-  const requested = Number(requestedSeason) || 0;
-  if (requested <= 0) return true;
-  const returned = Number(sourceSeason) || 0;
-  return returned > 0 ? returned === requested : requested === 1;
 }

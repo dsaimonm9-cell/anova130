@@ -5,6 +5,7 @@ const enabledState: Record<ApiProviderKey, boolean> = {
   anivexa: true,
   renime: true,
   zanix: true,
+  aniflow: true,
   movie_api: true,
 };
 
@@ -130,6 +131,30 @@ const telemetryStore: Record<ApiProviderKey, ApiAdapterTelemetry> = {
       'T-Cloud Resolver',
       'CF-Iframe Guard',
     ],
+    recentErrors: [],
+  },
+  aniflow: {
+    id: 'aniflow',
+    name: 'API 6 — AniFlow Anime Network',
+    category: 'anime',
+    baseUrl: 'https://aniflow.anova.cc.cd',
+    docsUrl: 'https://aniflow.anova.cc.cd',
+    configured: true,
+    configSource: 'default',
+    enabled: true,
+    healthy: true,
+    healthState: 'online',
+    status: 0,
+    lastCheckedAt: null,
+    lastSuccessAt: null,
+    lastLatencyMs: 0,
+    avgLatencyMs: 0,
+    totalRequests: 0,
+    successfulRequests: 0,
+    failedRequests: 0,
+    partialFallbackCount: 0,
+    supportedProviders: ['katana', 'flow', 'animex', 'buzz'],
+    features: ['AniList Play Lookup', 'SUB/DUB', 'Multi-Audio HLS', 'Subtitles', 'Intro/Outro Timestamps'],
     recentErrors: [],
   },
   movie_api: {
@@ -294,6 +319,7 @@ export function getAllAdapterTelemetrySnapshots(): ApiAdapterTelemetry[] {
     getAdapterTelemetrySnapshot('anivexa'),
     getAdapterTelemetrySnapshot('renime'),
     getAdapterTelemetrySnapshot('zanix'),
+    getAdapterTelemetrySnapshot('aniflow'),
     getAdapterTelemetrySnapshot('movie_api'),
   ];
 }

@@ -1,4 +1,4 @@
-export type ApiProviderKey = 'anivault' | 'anivexa' | 'renime' | 'zanix' | 'movie_api';
+export type ApiProviderKey = 'anivault' | 'anivexa' | 'renime' | 'zanix' | 'aniflow' | 'movie_api';
 
 export type ProviderHealthState = 'online' | 'degraded' | 'offline';
 

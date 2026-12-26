@@ -58,11 +58,8 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, './src'),
-        'react': path.resolve(__dirname, './node_modules/react'),
-        'react-dom': path.resolve(__dirname, './node_modules/react-dom'),
-        'react-router-dom': path.resolve(__dirname, './node_modules/react-router-dom'),
       },
-      dedupe: ['react', 'react-dom', 'react-router-dom', 'react-router'],
+      dedupe: ['react', 'react-dom', 'react-router-dom', 'react-router', 'scheduler', 'motion'],
     },
     optimizeDeps: {
       include: [
@@ -73,6 +70,18 @@ export default defineConfig(() => {
         'react-dom/client',
         'react-router-dom',
         'react-router',
+        'lucide-react',
+        'motion/react',
+        'zustand',
+        'zustand/middleware',
+        'sonner',
+        'hls.js',
+        'fuse.js',
+        'clsx',
+        'tailwind-merge',
+        '@firebase/app',
+        '@firebase/auth',
+        '@firebase/database',
       ],
     },
     server: {

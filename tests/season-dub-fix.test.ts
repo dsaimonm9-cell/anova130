@@ -21,6 +21,7 @@ import {
   rankCategorizedServerItems,
 } from '../server/anivaultClient';
 import { shouldHoldPlaybackErrorState } from '../src/lib/watchServerSelection';
+import { aniFlowInventoryCategory, aniFlowSeasonMatches } from '../src/lib/multiServerEligibility';
 import {
   detectLanguageAndCategory,
   default as animeProvider,
@@ -996,5 +997,20 @@ describe('AnOvA Permanent Season-wise & Episode-wise Dub/Server Fix Suite', () =
       ranked.map((s) => s.id),
       ['reanime-hd1', 'anikoto-vidplay-dub', 'zoko-dub', 'anikoto-vidstream-2-dub', 'megaplay-dub', 'kaa-cf']
     );
+  });
+
+  it('23. aniFlowSeasonMatches & aniFlowInventoryCategory classify AniFlow sources cleanly and isolate seasons', () => {
+    assert.equal(aniFlowSeasonMatches(1, undefined), true);
+    assert.equal(aniFlowSeasonMatches(2, undefined), false);
+    assert.equal(aniFlowSeasonMatches(2, undefined, { canonicalIdMatched: true }), true);
+    assert.equal(aniFlowSeasonMatches(2, 2), true);
+    assert.equal(aniFlowSeasonMatches(2, 1), false);
+    assert.equal(aniFlowSeasonMatches(0, 1), false);
+
+    assert.equal(aniFlowInventoryCategory({ id: 'katana-sub', type: 'SUB', audio: 'sub' }), 'sub');
+    assert.equal(aniFlowInventoryCategory({ id: 'katana-dub', type: 'DUB', audio: 'dub' }), 'dub');
+    assert.equal(aniFlowInventoryCategory({ id: 'animex-yuri-sub', type: 'SUB', language: 'Japanese', serverName: 'Yuri (Sub)' }), 'sub');
+    assert.equal(aniFlowInventoryCategory({ id: 'buzz-dub', serverName: 'Buzz (English Dub)', type: 'DUB', audio: 'dub' }), 'dub');
+    assert.equal(aniFlowInventoryCategory({ id: 'raw-srv', type: 'RAW', audio: 'raw' }), 'raw');
   });
 });

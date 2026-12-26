@@ -262,17 +262,18 @@ describe('Canonical Identity & Title Matching Unit Guards', () => {
     assert.equal(extracted.sub.length, 1, 'Duplicate sub server entries must be deduplicated');
   });
 
-  it('registers all five approved AnOvA API adapters (AniVault, Anivexa, ReNime, Zanix, Movie API)', () => {
+  it('registers all six approved AnOvA API adapters (AniVault, Anivexa, ReNime, Zanix, AniFlow, Movie API)', () => {
     const snapshots = getAllAdapterTelemetrySnapshots();
-    assert.equal(snapshots.length, 5);
+    assert.equal(snapshots.length, 6);
     const byKey = new Map(snapshots.map((s) => [s.id, s]));
     assert.deepEqual(
       new Set(byKey.keys()),
-      new Set(['anivault', 'anivexa', 'renime', 'zanix', 'movie_api'])
+      new Set(['anivault', 'anivexa', 'renime', 'zanix', 'aniflow', 'movie_api'])
     );
     assert.equal(byKey.get('anivault')?.baseUrl, 'https://api.anova.cc.cd');
     assert.equal(byKey.get('anivexa')?.baseUrl, 'https://api2.anova.cc.cd');
     assert.equal(byKey.get('renime')?.baseUrl, 'https://api3.anova.cc.cd');
+    assert.equal(byKey.get('aniflow')?.baseUrl, 'https://aniflow.anova.cc.cd');
     assert.equal(byKey.get('zanix')?.pm2Process, 'anova-zanix-api');
     assert.equal(byKey.get('zanix')?.defaultPort, 5060);
     assert.equal(byKey.get('movie_api')?.pm2Process, 'novaverse-movie-api');

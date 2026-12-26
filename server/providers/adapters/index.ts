@@ -4,6 +4,7 @@ import { checkAniVaultAdapterHealth } from './anivaultAdapter.ts';
 import { checkAnivexaAdapterHealth } from './anivexaAdapter.ts';
 import { checkRenimeAdapterHealth } from './renimeAdapter.ts';
 import { checkZanixAdapterHealth, resolveZanixUrl } from './zanixAdapter.ts';
+import { checkAniFlowAdapterHealth, resolveAniFlowUrl } from './aniflowAdapter.ts';
 import { checkMovieApiAdapterHealth, resolveMovieApiUrl } from './movieApiAdapter.ts';
 import {
   getAllAdapterTelemetrySnapshots,
@@ -18,15 +19,17 @@ export * from './anivaultAdapter.ts';
 export * from './anivexaAdapter.ts';
 export * from './renimeAdapter.ts';
 export * from './zanixAdapter.ts';
+export * from './aniflowAdapter.ts';
 export * from './movieApiAdapter.ts';
 export * from '../providerConfigStore.ts';
 
 export async function refreshAllAdapterHealth() {
   // Ensure dynamic config URLs are synced into telemetry before probing
   resolveZanixUrl();
+  resolveAniFlowUrl();
   resolveMovieApiUrl();
 
-  const [anivault, anivexa, renime, zanix, movie_api] = await Promise.all([
+  const [anivault, anivexa, renime, zanix, movie_api, aniflow] = await Promise.all([
     checkAniVaultAdapterHealth().catch((e) => ({
       id: 'anivault' as const,
       ok: false,
@@ -82,12 +85,24 @@ export async function refreshAllAdapterHealth() {
       providers: ['novaverse-movie-api'],
       error: e?.message || 'Movie API health check failed',
     })),
+    checkAniFlowAdapterHealth().catch((e) => ({
+      id: 'aniflow' as const,
+      ok: false,
+      configured: true,
+      healthState: 'offline' as const,
+      status: 0,
+      latencyMs: 0,
+      baseUrl: resolveAniFlowUrl().url,
+      providers: ['katana', 'flow', 'animex', 'buzz'],
+      error: e?.message || 'AniFlow health check failed',
+    })),
   ]);
-  return { anivault, anivexa, renime, zanix, movie_api };
+  return { anivault, anivexa, renime, zanix, aniflow, movie_api };
 }
 
 export async function getAdaptersDiagnosticsSummary(forceRefreshHealth: boolean = false) {
   resolveZanixUrl();
+  resolveAniFlowUrl();
   resolveMovieApiUrl();
 
   let liveHealth: Awaited<ReturnType<typeof refreshAllAdapterHealth>> | null = null;
@@ -109,6 +124,7 @@ export async function getAdaptersDiagnosticsSummary(forceRefreshHealth: boolean 
       anivexaEnabled: isAdapterEnabled('anivexa'),
       renimeEnabled: isAdapterEnabled('renime'),
       zanixEnabled: isAdapterEnabled('zanix'),
+      aniflowEnabled: isAdapterEnabled('aniflow'),
       movieApiEnabled: isAdapterEnabled('movie_api'),
     },
   };
