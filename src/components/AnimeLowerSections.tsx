@@ -382,10 +382,14 @@ export function AnimeLowerSections({
           >
             {sortedSeasonCards.map((sOpt) => {
               const isSelected = Number(activeSeasonNumber || 1) === Number(sOpt.seasonNumber);
+              const effectiveEpCount =
+                sortedSeasonCards.length === 1 && resolvedEpisodes && resolvedEpisodes > 0
+                  ? resolvedEpisodes
+                  : (isSelected && resolvedEpisodes && resolvedEpisodes > 0 && !sOpt.episodes ? resolvedEpisodes : sOpt.episodes);
               const metaLine = [
                 sOpt.year,
                 sOpt.format || 'TV',
-                sOpt.episodes ? `${sOpt.episodes} EP` : null,
+                effectiveEpCount ? `${effectiveEpCount} EP` : null,
               ]
                 .filter(Boolean)
                 .join(' · ');

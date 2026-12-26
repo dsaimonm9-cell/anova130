@@ -1104,7 +1104,13 @@ export function Detail() {
                         <p className="text-xs font-bold text-white line-clamp-2 group-hover:text-primary transition-colors">{sOpt.title}</p>
                         <p className="text-[10px] text-gray-400">
                           {sOpt.format || 'TV'}
-                          {sOpt.episodes ? ` • ${sOpt.episodes} Eps` : ''}
+                          {(() => {
+                            const dispEps =
+                              validSeasonOptions.length === 1 && episodes.length > 0
+                                ? episodes.length
+                                : sOpt.episodes;
+                            return dispEps ? ` • ${dispEps} Eps` : '';
+                          })()}
                           {sOpt.year ? ` • ${sOpt.year}` : ''}
                         </p>
                       </div>

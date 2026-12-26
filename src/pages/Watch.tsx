@@ -41,6 +41,7 @@ import {
   shouldTriggerAutoFailover,
   resolvePlaybackErrorAction,
   shouldAllowDirectEmbedFallback,
+  shouldHoldPlaybackErrorState,
 } from '../lib/watchServerSelection';
 import {
   deriveClientSeasonNumber,
@@ -1541,9 +1542,15 @@ export function Watch() {
       if (!activeSeasonOption || activeSeasonOption.seasonNumber !== matched.seasonNumber) {
         setActiveSeasonOption(matched);
         if (matched.episodes && matched.episodes > 0) {
-          setAnime((prev: any) =>
-            prev ? { ...prev, episodes: matched.episodes, seasonNumber: matched.seasonNumber } : prev
-          );
+          setAnime((prev: any) => {
+            if (!prev) return prev;
+            const prevEpNum = Number(prev?.episodes?.eps || prev?.episodes?.sub || prev?.episodes || prev?.totalEpisodes || 0) || 0;
+            const nextEps =
+              validSeasonOptions.length <= 1 && prevEpNum > matched.episodes
+                ? prevEpNum
+                : matched.episodes;
+            return { ...prev, episodes: nextEps, seasonNumber: matched.seasonNumber };
+          });
         }
       }
     }
@@ -2845,6 +2852,7 @@ export function Watch() {
           setSdkStreamError(null);
         } else {
           const hasAniVaultPool = Boolean(
+            !isAnimeInfoSettled ||
             aniVaultServersLoading ||
             selectedAniVaultServerId ||
             aniVaultServers?.hasSub ||
@@ -2878,6 +2886,7 @@ export function Watch() {
       .catch((err) => {
         if (controller.signal.aborted || err?.name === 'AbortError' || reqSeq !== sdkStreamReqSeqRef.current) return;
         const hasAniVaultPool = Boolean(
+          !isAnimeInfoSettled ||
           aniVaultServersLoading ||
           selectedAniVaultServerId ||
           aniVaultServers?.hasSub ||
@@ -4844,23 +4853,8 @@ export function Watch() {
     const epNum = Math.max(1, Number(episode || 1));
     if (!aniVaultServers || aniVaultServersLoading) return;
     if (Number(aniVaultServers.episode) !== epNum) return;
-    if (aniVaultServers.backupResolved !== true && aniVaultBackupResolvedEp !== epNum) return;
 
     const cats = aniVaultServers.categories || {};
-    const autoFallbackKey = `${effectiveWatchId || ''}::${epNum}::${audio}`;
-    const shouldAutoFallback =
-      !isCustomEpisode &&
-      !isManualServerSelectRef.current &&
-      !serverSwitchError &&
-      !failedAniVaultServer &&
-      !selectedServerUrl &&
-      !isResolvingSdkStream &&
-      !isAniVaultSwitching &&
-      lastAutoFallbackKeyRef.current !== autoFallbackKey &&
-      (Boolean(sdkStreamError) || sdkServers.length === 0);
-
-    if (isManualServerSelectRef.current || (pendingAniVaultAutoEpRef.current !== epNum && !shouldAutoFallback)) return;
-
     const targetCat = preferredServerCategoryRef.current || (audio === 'dub' ? 'englishDub' : 'sub');
     const selection = selectServerForAudioAndCategory({
       categories: cats,
@@ -4868,6 +4862,25 @@ export function Watch() {
       targetCategory: targetCat,
       preferredServerName: preferredServerNameRef.current,
     });
+
+    const isBackupSettled = aniVaultServers.backupResolved === true || aniVaultBackupResolvedEp === epNum;
+    // If primary servers already have a direct match for the active language/category, don't stall behind backup adapter
+    if (!isBackupSettled && (!selection.chosen || selection.usedAlternateDub)) {
+      return;
+    }
+
+    const autoFallbackKey = `${effectiveWatchId || ''}::${epNum}::${audio}`;
+    const shouldAutoFallback =
+      !isCustomEpisode &&
+      !isManualServerSelectRef.current &&
+      !serverSwitchError &&
+      !failedAniVaultServer &&
+      !selectedServerUrl &&
+      !isAniVaultSwitching &&
+      lastAutoFallbackKeyRef.current !== autoFallbackKey &&
+      (Boolean(sdkStreamError) || (!isResolvingSdkStream && sdkServers.length === 0));
+
+    if (isManualServerSelectRef.current || (pendingAniVaultAutoEpRef.current !== epNum && !shouldAutoFallback)) return;
 
     const keepArmedForPartial = Boolean(aniVaultServers.partial === true && !selection.chosen && !selection.usedAlternateDub);
     if (!keepArmedForPartial) {
@@ -4907,7 +4920,7 @@ export function Watch() {
         isAutoFallback: true,
         preferredLangOverride: selection.preferredLangOverride,
       });
-    } else if (audio === 'dub') {
+    } else if (isBackupSettled && audio === 'dub') {
       const noDubMsg =
         selection.shouldFallbackToSub && selection.subPool.length > 0
           ? `${targetCat !== 'englishDub' && targetCat !== 'sub' ? animeProvider.getClientDubLabel(targetCat) : 'Dub'} is unavailable for Episode ${epNum}. Only Japanese (Sub) is available.`
@@ -4918,7 +4931,7 @@ export function Watch() {
       if (!selectedServerUrl && sdkServers.every((s) => (s.audioMode || 'sub') !== 'dub')) {
         setPlayerError({ reason: noDubMsg, code: 'NO_DUB_AVAILABLE' });
       }
-    } else if (!selectedServerUrl && !shouldAutoFallback) {
+    } else if (isBackupSettled && !selectedServerUrl && !shouldAutoFallback) {
       setSdkRetryCounter((c) => c + 1);
     }
   }, [effectiveWatchId, aniVaultServers, aniVaultServersLoading, aniVaultBackupResolvedEp, episode, audio, selectedServerUrl, isCustomEpisode, isResolvingSdkStream, isAniVaultSwitching, sdkStreamError, sdkServers, handleSwitchAniVaultServer]);
@@ -5441,7 +5454,7 @@ export function Watch() {
     // Prefer failover within the exact active AniVault language bucket first so e.g. Hindi Dub never jumps to English Dub
     const cats = aniVaultServers?.categories;
     const epMatches = !aniVaultServers?.episode || Number(aniVaultServers.episode) === Math.max(1, Number(episode || 1));
-    if (cats && epMatches && (selectedAniVaultServerId || (activeCat !== 'sub' && activeCat !== 'englishDub'))) {
+    if (cats && epMatches) {
       const activeSpec = animeProvider.getClientLanguageSpec(activeCat);
       const sameLangPool = [
         ...(Array.isArray(cats[activeCat]) ? cats[activeCat] : []),
@@ -5791,13 +5804,18 @@ export function Watch() {
               ? { ...merged, title: existingTitle }
               : merged;
             return activeSeasonOption
-              ? {
-                  ...finalizedBase,
-                  seasonNumber: activeSeasonOption.seasonNumber,
-                  ...(activeSeasonOption.episodes && activeSeasonOption.episodes > 0
-                    ? { episodes: activeSeasonOption.episodes, totalEpisodes: activeSeasonOption.episodes }
-                    : {}),
-                }
+              ? (() => {
+                  const baseEpNum = Number(finalizedBase?.episodes?.eps || finalizedBase?.episodes?.sub || finalizedBase?.episodes || finalizedBase?.totalEpisodes || 0) || 0;
+                  const seasonEpVal =
+                    activeSeasonOption.episodes && activeSeasonOption.episodes > 0
+                      ? (validSeasonOptions.length <= 1 && baseEpNum > activeSeasonOption.episodes ? baseEpNum : activeSeasonOption.episodes)
+                      : undefined;
+                  return {
+                    ...finalizedBase,
+                    seasonNumber: activeSeasonOption.seasonNumber,
+                    ...(seasonEpVal ? { episodes: seasonEpVal, totalEpisodes: seasonEpVal } : {}),
+                  };
+                })()
               : finalizedBase;
           });
           if (lockedMerged.poster || lockedMerged.banner) {
@@ -5818,13 +5836,18 @@ export function Watch() {
                 ? { ...merged, title: existingTitle }
                 : merged;
               return activeSeasonOption
-                ? {
-                    ...finalizedBase,
-                    seasonNumber: activeSeasonOption.seasonNumber,
-                    ...(activeSeasonOption.episodes && activeSeasonOption.episodes > 0
-                      ? { episodes: activeSeasonOption.episodes, totalEpisodes: activeSeasonOption.episodes }
-                      : {}),
-                  }
+                ? (() => {
+                    const baseEpNum = Number(finalizedBase?.episodes?.eps || finalizedBase?.episodes?.sub || finalizedBase?.episodes || finalizedBase?.totalEpisodes || 0) || 0;
+                    const seasonEpVal =
+                      activeSeasonOption.episodes && activeSeasonOption.episodes > 0
+                        ? (validSeasonOptions.length <= 1 && baseEpNum > activeSeasonOption.episodes ? baseEpNum : activeSeasonOption.episodes)
+                        : undefined;
+                    return {
+                      ...finalizedBase,
+                      seasonNumber: activeSeasonOption.seasonNumber,
+                      ...(seasonEpVal ? { episodes: seasonEpVal, totalEpisodes: seasonEpVal } : {}),
+                    };
+                  })()
                 : finalizedBase;
             });
             if (Array.isArray(normalizedShow.episodes) && normalizedShow.episodes.length > 0) {
@@ -5880,9 +5903,14 @@ export function Watch() {
     };
   }, [anime, episode, effectiveWatchId]);
 
+  const metaAnimeEpNum = Number(
+    activeAnime?.episodes?.eps || activeAnime?.episodes?.sub || activeAnime?.episodes || activeAnime?.totalEpisodes || 0
+  );
+  const seasonOptEpNum = activeSeasonOption?.episodes && activeSeasonOption.episodes > 0 ? activeSeasonOption.episodes : 0;
   const activeEpisodeTotalNum = Number(
-    (activeSeasonOption?.episodes && activeSeasonOption.episodes > 0 ? activeSeasonOption.episodes : undefined) ??
-      (activeAnime?.episodes?.eps || activeAnime?.episodes?.sub || activeAnime?.episodes || activeAnime?.totalEpisodes || 0)
+    validSeasonOptions.length <= 1
+      ? Math.max(seasonOptEpNum, metaAnimeEpNum)
+      : (seasonOptEpNum || metaAnimeEpNum || 0)
   );
   const allEpisodesForList = React.useMemo(() => {
     const knownMetaMax = Number.isFinite(activeEpisodeTotalNum) && activeEpisodeTotalNum > 0 ? Math.min(2000, activeEpisodeTotalNum) : 0;
@@ -6261,7 +6289,26 @@ export function Watch() {
           </div>
         ) : (!activePlaybackUrl || !isValidEmbedUrl(activePlaybackUrl)) ? (
           <div className="w-full h-full relative overflow-hidden bg-[#030712] flex flex-col items-center justify-center p-6 text-center z-20">
-            {(isCheckingServers || isResolvingSdkStream || isLoadingDbEpisode || Boolean(isAniVaultSwitching) || Boolean(switchingProviderId)) ? (
+            {shouldHoldPlaybackErrorState({
+              isAnimeInfoSettled,
+              isCheckingServers,
+              isResolvingSdkStream,
+              isLoadingDbEpisode,
+              isAniVaultSwitching,
+              switchingProviderId,
+              aniVaultServersLoading,
+              hasAvailableFallbackServers: Boolean(
+                !isCustomEpisode &&
+                  aniVaultServers &&
+                  Number(aniVaultServers.episode) === Math.max(1, Number(episode || 1)) &&
+                  ((audio === 'sub' && (aniVaultServers.hasSub || (aniVaultServers.categories?.sub?.length || 0) > 0)) ||
+                    (audio === 'dub' && (aniVaultServers.hasDub || Object.keys(aniVaultServers.categories || {}).some((k) => k !== 'sub' && k !== 'raw' && k !== 'embed' && k !== 'hls' && (aniVaultServers.categories?.[k]?.length || 0) > 0))))
+              ),
+              isManualSelection: isManualServerSelectRef.current,
+              hasExplicitPlayerError: Boolean(playerError),
+              hasExplicitServerSwitchError: Boolean(serverSwitchError),
+              hasExplicitAudioSwitchError: Boolean(audioSwitchError),
+            }) ? (
               <RealLoaderOverlay testId="video-resolving-loader" />
             ) : (
               <>
@@ -7233,6 +7280,10 @@ export function Watch() {
                     });
                   };
 
+                  const isServersPending =
+                    aniVaultServersLoading ||
+                    (!aniVaultServers && (!isAnimeInfoSettled || isResolvingSdkStream || isCheckingServers));
+
                   const dubSections: Array<{ key: string; label: string; items: any[]; emptyText: string }> = [];
                   if (audio === 'dub') {
                     const targetCatKeys =
@@ -7273,11 +7324,18 @@ export function Watch() {
                         });
                       }
                     }
-                    if (activeDubFilter === 'all' && (embedDubServers.length > 0 || dubSections.length === 0)) {
+                    if (activeDubFilter === 'all' && embedDubServers.length > 0) {
                       dubSections.push({
                         key: 'embed',
                         label: 'Embed',
                         items: embedDubServers,
+                        emptyText: `No Dub Embed servers available for Episode ${episode}.`,
+                      });
+                    } else if (activeDubFilter === 'all' && dubSections.length === 0 && !isServersPending && Boolean(aniVaultServers)) {
+                      dubSections.push({
+                        key: 'dub',
+                        label: 'Dub',
+                        items: [],
                         emptyText: `No Dub servers available for Episode ${episode}.`,
                       });
                     }
@@ -7608,7 +7666,7 @@ export function Watch() {
                       resolveServerDownloadUrl={resolveServerDownloadUrl}
                       standaloneDownloads={standaloneDownloads}
                       getSafeDownloadUrl={getSafeDownloadUrl}
-                      isLoadingServers={aniVaultServersLoading}
+                      isLoadingServers={isServersPending}
                       hasServersPayload={Boolean(aniVaultServers)}
                       serverSwitchError={serverSwitchError}
                       audioSwitchError={audioSwitchError}

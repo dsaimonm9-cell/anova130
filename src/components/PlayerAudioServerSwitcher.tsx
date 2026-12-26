@@ -293,13 +293,18 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
 
       {/* 4. Server Sections (Compact Multi-Row Wrapped Pills on Mobile & Desktop) */}
       {isLoadingServers && !hasServersPayload ? (
-        <div className="py-3 flex items-center gap-2 text-xs text-zinc-300">
+        <div className="py-3 flex items-center gap-2 text-xs text-zinc-300" data-testid="servers-loading-indicator">
           <RefreshCw size={13} className="animate-spin text-zinc-300" />
           <span>Loading servers for Episode {episode}...</span>
         </div>
       ) : audio === 'dub' && dubFilterOptions.length > 1 && isDubSectionsCollapsed ? null : (
         <div className="space-y-4">
-          {sections.map((section) => {
+          {sections.length === 0 && isLoadingServers ? (
+            <div className="py-3 flex items-center gap-2 text-xs text-zinc-300" data-testid="servers-loading-indicator">
+              <RefreshCw size={13} className="animate-spin text-zinc-300" />
+              <span>Loading servers for Episode {episode}...</span>
+            </div>
+          ) : sections.map((section) => {
             const isEmbedSec = section.key === 'embed';
             const totalEmbeds = section.entries.length;
             const visibleEntries =

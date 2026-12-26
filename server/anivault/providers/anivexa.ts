@@ -639,11 +639,11 @@ export async function discoverAnivexaServers(params: {
 
   // Isolate slower/mixed providers into separate batches so verified multi-language bundles (reanime, animesalt) unpack immediately
   const providerBatchConfigs: Array<{ providers: string[]; timeoutMs: number }> = [
-    { providers: ['reanime', 'animesalt'], timeoutMs: 5200 },
-    { providers: ['mmani', 'animedunya'], timeoutMs: 5200 },
-    { providers: ['anipm', 'animeheaven'], timeoutMs: 5200 },
-    { providers: ['animegg'], timeoutMs: 5200 },
-    { providers: ['kaa'], timeoutMs: 5500 },
+    { providers: ['reanime', 'animesalt'], timeoutMs: 3600 },
+    { providers: ['mmani', 'animedunya'], timeoutMs: 3600 },
+    { providers: ['anipm', 'animeheaven'], timeoutMs: 3600 },
+    { providers: ['animegg'], timeoutMs: 3600 },
+    { providers: ['kaa'], timeoutMs: 3900 },
   ];
 
   const byCategory: Record<string, AnivexaCategorizedItem[]> = {

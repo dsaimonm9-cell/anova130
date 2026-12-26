@@ -492,6 +492,9 @@ export function buildValidSeasonList(
     }
     const sortedHub = Array.from(bySeasonNum.values()).sort((a, b) => a.seasonNumber - b.seasonNumber);
     if (sortedHub.length > 0) {
+      if (sortedHub.length === 1 && baseEpCount && baseEpCount > 0 && (!sortedHub[0].episodes || baseEpCount > sortedHub[0].episodes)) {
+        sortedHub[0].episodes = baseEpCount;
+      }
       return sortedHub;
     }
   }
