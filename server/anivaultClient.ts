@@ -2506,7 +2506,7 @@ export async function aniVaultGetAnimeSeasons(
     ].filter((t) => t && !isPlaceholderTitleHint(t)))
   );
 
-  const [searchLists, mapRes, hubStruct] = await Promise.all([
+  const [searchLists, mapRes, hubStruct, seasonPoolForSeasons] = await Promise.all([
     Promise.all(searchQueries.map((q) => aniVaultSearch(q, 18, 1).catch(() => []))),
     resolved?.anilistId ? fetchAnivexaMapData(resolved.anilistId) : Promise.resolve(null),
     resolvedIsMovie
@@ -2517,6 +2517,7 @@ export async function aniVaultGetAnimeSeasons(
           malId: resolved?.malId,
           isMovie: false,
         }).catch(() => null),
+    getSeasonMediaPool().catch(() => ({ media: [] as any[], banners: {} as Record<string, string>, season: null, seasonYear: null })),
   ]);
 
   const flatSearchRes = searchLists.flat();
@@ -2753,6 +2754,14 @@ export async function aniVaultGetAnimeSeasons(
     const baseHubTargetId = String(resolved?.anilistId || resolved?.malId || rawId).trim();
     const hubPoster = hubStruct.poster || '';
 
+    const seasonMatchForHub =
+      (seasonPoolForSeasons?.media || []).find(
+        (m: any) =>
+          (resolved?.anilistId && Number(m?.id) === resolved.anilistId) ||
+          (resolved?.malId && Number(m?.idMal) === resolved.malId)
+      ) || null;
+    const isSingleSeasonHub = hubStruct.seasons.length === 1;
+
     const hubEntries = hubStruct.seasons.map((hs) => {
       // Attempt to align multi-cour AniList entries (like Attack on Titan S2/S3/S4) onto the matching hub season
       const matchedRel =
@@ -2775,6 +2784,15 @@ export async function aniVaultGetAnimeSeasons(
       const alIdForSeason = useSeparateAlTarget ? Number(matchedRel.anilistId) : (resolved?.anilistId || undefined);
       const malIdForSeason = useSeparateAlTarget ? (Number(matchedRel.malId) || undefined) : (resolved?.malId || undefined);
 
+      const resolvedSeasonEpCount = isSingleSeasonHub
+        ? reconcileSingleSeasonHubEpisodeCount({
+            hubEpisodeCount: hs.episodeCount,
+            totalMetaEpisodes: Number(resolved?.episodeCount || mapRes?.episodes || seasonMatchForHub?.episodes || 0),
+            status: seasonMatchForHub?.status || mapRes?.status || (resolved as any)?.status,
+            nextAiringEpisode: seasonMatchForHub?.nextAiringEpisode?.episode,
+          })
+        : hs.episodeCount;
+
       return {
         id: useSeparateAlTarget ? String(matchedRel.anilistId) : baseHubTargetId,
         al_id: alIdForSeason,
@@ -2791,10 +2809,10 @@ export async function aniVaultGetAnimeSeasons(
         banner: (useSeparateAlTarget ? matchedRel?.banner || matchedRel?.poster : '') || hubPoster || '',
         type: 'TV',
         format: 'TV',
-        episodes: hs.episodeCount,
+        episodes: resolvedSeasonEpCount || hs.episodeCount,
         seasonNumber: hs.seasonNumber,
         episodeStart: hs.episodeStart,
-        episodeEnd: hs.episodeEnd,
+        episodeEnd: isSingleSeasonHub && resolvedSeasonEpCount > hs.episodeEnd ? resolvedSeasonEpCount : hs.episodeEnd,
         isInternalSeasonHub: true,
         provider: hubStruct.provider,
         providerSlug: hubStruct.slug,
@@ -3308,18 +3326,26 @@ export async function aniVaultGetEpisodes(
   const nextAiring = Number(seasonMatch?.nextAiringEpisode?.episode) || 0;
   const infoEpCount = Number(infoCountRes.ok ? infoCountRes.data?.episodeCount : 0) || 0;
   const detailEpCount = Number(malAnimeDetailRes.ok ? (malAnimeDetailRes.data?.data?.episodes ?? malAnimeDetailRes.data?.episodes) : 0) || 0;
-  const knownCount = Math.min(
-    2000,
-    Math.max(
-      seasonEpCount || 0,
-      nextAiring > 1 ? nextAiring - 1 : 0,
-      Number(resolved.episodeCount) || 0,
-      infoEpCount,
-      detailEpCount,
-      avxSubEps.length || 0,
-      detectedIsMovie ? 1 : 0
-    )
+  const epStatusStr = String(
+    seasonMatch?.status ||
+      (infoCountRes.ok ? infoCountRes.data?.status : '') ||
+      (malAnimeDetailRes.ok ? (malAnimeDetailRes.data?.data?.status ?? malAnimeDetailRes.data?.status) : '') ||
+      (resolved as any)?.status ||
+      ''
   );
+  const isReleasingAnime = /releasing|currently\s+airing/i.test(epStatusStr);
+  const plannedMetaMax =
+    isReleasingAnime && nextAiring > 1
+      ? Math.max(nextAiring - 1, megaplayEps.length, avxSubEps.length, malEps.length)
+      : Math.max(
+          seasonEpCount || 0,
+          nextAiring > 1 ? nextAiring - 1 : 0,
+          Number(resolved.episodeCount) || 0,
+          infoEpCount,
+          detailEpCount,
+          avxSubEps.length || 0
+        );
+  const knownCount = Math.min(2000, Math.max(plannedMetaMax, detectedIsMovie ? 1 : 0));
 
   // Movies must keep dedicated single-feature movie playback identity rather than fabricating multi-episode TV rows
   if (detectedIsMovie) {
@@ -4227,11 +4253,11 @@ export async function aniVaultGetCategorizedServers(params: {
 
   const [idLookupOutcome, preAliasesOutcome] = await Promise.all([
     hasDirectHints
-      ? withTimeoutStatus(idLookupPromise, 2600, null)
-      : withTimeoutStatus(idLookupPromise, 15000, null),
+      ? withTimeoutStatus(idLookupPromise, 1400, null)
+      : withTimeoutStatus(idLookupPromise, 10000, null),
     hasDirectHints
-      ? withTimeoutStatus(preAliasesPromise, 2600, null)
-      : withTimeoutStatus(preAliasesPromise, 15000, null),
+      ? withTimeoutStatus(preAliasesPromise, 1400, null)
+      : withTimeoutStatus(preAliasesPromise, 10000, null),
   ]);
   const resolved = idLookupOutcome.value;
   const preAliases = preAliasesOutcome.value;
@@ -4372,13 +4398,13 @@ export async function aniVaultGetCategorizedServers(params: {
       );
       const [avSub, avDub, mpEpRes] = await Promise.all([
         idParam
-          ? aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=sub&source=megaplay`, { ttlSec: 180, timeoutMs: 6000 })
+          ? aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=sub&source=megaplay`, { ttlSec: 180, timeoutMs: 4500 })
           : Promise.resolve({ ok: false, status: 0, data: null }),
         idParam
-          ? aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=dub&source=megaplay`, { ttlSec: 180, timeoutMs: 6000 })
+          ? aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=dub&source=megaplay`, { ttlSec: 180, timeoutMs: 4500 })
           : Promise.resolve({ ok: false, status: 0, data: null }),
         shouldCheckEpList
-          ? aniVaultFetchJson<any>(`/api/episodes?${idParam}&source=megaplay`, { ttlSec: 1800, timeoutMs: 2500 }).catch(() => ({ ok: false, status: 0, data: null }))
+          ? aniVaultFetchJson<any>(`/api/episodes?${idParam}&source=megaplay`, { ttlSec: 1800, timeoutMs: 2200 }).catch(() => ({ ok: false, status: 0, data: null }))
           : Promise.resolve({ ok: false, status: 0, data: null }),
       ]);
       const mpEps: any[] = mpEpRes?.ok && Array.isArray(mpEpRes?.data?.episodes) ? mpEpRes.data.episodes : [];
@@ -4409,8 +4435,8 @@ export async function aniVaultGetCategorizedServers(params: {
       const t0 = Date.now();
       if (!idParam) return { subEntries: [] as any[], dubEntries: [] as any[], elapsedMs: 0, hadTransient: false };
       const [avSub, avDub] = await Promise.all([
-        aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=sub&source=anikoto`, { ttlSec: 180, timeoutMs: 6000 }),
-        aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=dub&source=anikoto`, { ttlSec: 180, timeoutMs: 6000 }),
+        aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=sub&source=anikoto`, { ttlSec: 180, timeoutMs: 4500 }),
+        aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=dub&source=anikoto`, { ttlSec: 180, timeoutMs: 4500 }),
       ]);
       const hadTransient = isTransientFetchFailure(avSub) || isTransientFetchFailure(avDub);
       if (hadTransient) {
@@ -4431,10 +4457,10 @@ export async function aniVaultGetCategorizedServers(params: {
       const t0 = Date.now();
       const [avSub, avDub] = await Promise.all([
         idParam
-          ? aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${globalEp}&type=sub&source=zokoanime`, { ttlSec: 300, timeoutMs: 6000 })
+          ? aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${globalEp}&type=sub&source=zokoanime`, { ttlSec: 300, timeoutMs: 4500 })
           : Promise.resolve({ ok: false, status: 0, data: null }),
         idParam
-          ? aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${globalEp}&type=dub&source=zokoanime`, { ttlSec: 300, timeoutMs: 6000 })
+          ? aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${globalEp}&type=dub&source=zokoanime`, { ttlSec: 300, timeoutMs: 4500 })
           : Promise.resolve({ ok: false, status: 0, data: null }),
       ]);
       const hadTransient = Boolean(idParam && (isTransientFetchFailure(avSub) || isTransientFetchFailure(avDub)));
@@ -4459,7 +4485,7 @@ export async function aniVaultGetCategorizedServers(params: {
       const avDesi = await aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=all&source=desidub`, {
         ttlSec: 120,
         cache404TtlSec: 15,
-        timeoutMs: 5000,
+        timeoutMs: 4500,
       });
       const hadTransient = isTransientFetchFailure(avDesi);
       if (hadTransient) {
@@ -4472,22 +4498,38 @@ export async function aniVaultGetCategorizedServers(params: {
       return { entries, elapsedMs: Date.now() - t0, hadTransient };
     })();
 
-    // Lightweight episode title hint (reuses MAL episode cache) for disambiguating merged TVDB cours like Demon Slayer Entertainment District vs Swordsmith Village
-    let expectedEpisodeTitle: string | undefined;
-    if (!isMovie && effectiveMalId && detectedSeasonNum > 1) {
-      try {
-        const malPage = Math.max(1, Math.ceil(globalEp / 100));
-        const malEpRes = await aniVaultFetchJson<any>(`/api/mal/anime/${effectiveMalId}/episodes?page=${malPage}`, {
-          ttlSec: 1800,
-          timeoutMs: 1400,
-        }).catch(() => null);
-        const malRows: any[] = malEpRes?.ok && Array.isArray(malEpRes.data?.data) ? malEpRes.data.data : [];
-        const epRow = malRows.find((r: any) => Number(r?.malId ?? r?.episode ?? r?.number) === globalEp) || malRows[globalEp - 1];
-        if (epRow?.title && typeof epRow.title === 'string') {
-          expectedEpisodeTitle = epRow.title.trim();
-        }
-      } catch {}
-    }
+    // Overlap episode title hint lookup strictly with renime task instead of blocking other providers
+    const renimePromise = (async () => {
+      let expectedEpisodeTitle: string | undefined;
+      if (!isMovie && effectiveMalId && detectedSeasonNum > 1) {
+        try {
+          const malPage = Math.max(1, Math.ceil(globalEp / 100));
+          const malEpRes = await aniVaultFetchJson<any>(`/api/mal/anime/${effectiveMalId}/episodes?page=${malPage}`, {
+            ttlSec: 1800,
+            timeoutMs: 900,
+          }).catch(() => null);
+          const malRows: any[] = malEpRes?.ok && Array.isArray(malEpRes.data?.data) ? malEpRes.data.data : [];
+          const epRow = malRows.find((r: any) => Number(r?.malId ?? r?.episode ?? r?.number) === globalEp) || malRows[globalEp - 1];
+          if (epRow?.title && typeof epRow.title === 'string') {
+            expectedEpisodeTitle = epRow.title.trim();
+          }
+        } catch {}
+      }
+      return getRenimeEpisodeSources({
+        anilistId: alId,
+        malId,
+        title: animeTitle,
+        titles: wawTitleCandidates,
+        prequelTitles: (aliasResult as any).prequelTitles,
+        ep: renimeEp,
+        season: detectedSeasonNum,
+        isMovie,
+        prequelEpisodes: prequelEpisodesCount,
+        immediatePrequelEpisodes: immediatePrequelEpCount,
+        expectedEpisodesCount,
+        expectedEpisodeTitle,
+      });
+    })();
 
     const [
       megaplayResult,
@@ -4513,7 +4555,7 @@ export async function aniVaultGetCategorizedServers(params: {
           ep: globalEp,
           isMovie,
         }),
-        10000,
+        6000,
         { sub: [], englishDub: [], hindiDub: [], koreanDub: [], embed: [], byCategory: {}, dubGroups: [] }
       ),
       withTimeoutStatus(
@@ -4525,25 +4567,12 @@ export async function aniVaultGetCategorizedServers(params: {
           format: expectedFmt,
           ep: globalEp,
         }),
-        12000,
+        6500,
         { sub: [], englishDub: [], hindiDub: [], koreanDub: [], embed: [], byCategory: {}, dubGroups: [], partial: true, incompleteProviders: ['anivexa:timeout'] }
       ),
       withTimeoutStatus(
-        getRenimeEpisodeSources({
-          anilistId: alId,
-          malId,
-          title: animeTitle,
-          titles: wawTitleCandidates,
-          prequelTitles: (aliasResult as any).prequelTitles,
-          ep: renimeEp,
-          season: detectedSeasonNum,
-          isMovie,
-          prequelEpisodes: prequelEpisodesCount,
-          immediatePrequelEpisodes: immediatePrequelEpCount,
-          expectedEpisodesCount,
-          expectedEpisodeTitle,
-        }),
-        12000,
+        renimePromise,
+        7500,
         { connected: false, items: [], hasMultiAudio: false, partial: true, incompleteProviders: ['renime:timeout'] }
       ),
       withTimeoutStatus(
@@ -4556,7 +4585,7 @@ export async function aniVaultGetCategorizedServers(params: {
           format: expectedFmt,
           ep: globalEp,
         }),
-        7500,
+        5000,
         { connected: false, animeId: null, episodeId: null, sub: [], dub: [], raw: [] }
       ),
     ]);
@@ -5337,6 +5366,13 @@ export async function aniVaultGetCategorizedServers(params: {
       };
     }
 
+    // Rank each bucket so consistently healthy HLS providers appear first for autoplay without dropping a single server
+    for (const key of Object.keys(categoriesMap)) {
+      if (Array.isArray(categoriesMap[key]) && categoriesMap[key].length > 1) {
+        categoriesMap[key] = rankCategorizedServerItems(categoriesMap[key]);
+      }
+    }
+
     const { raw: rawListForSeparation, ...categoriesWithoutRaw } = categoriesMap;
     const rawList = Array.isArray(rawListForSeparation) ? rawListForSeparation : [];
     const dubGroups = buildDubGroupsFromCategories(categoriesWithoutRaw);
@@ -5420,61 +5456,173 @@ export async function aniVaultGetCategorizedServers(params: {
   return applyActiveTypeToCategorizedPayload(res, activeType);
 }
 
-/** Lightweight playability probe used ONLY during automatic cross-API failover (never rejects healthy timeouts or valid iframes). */
-async function verifyPlayableStreamResult(candidate: any): Promise<boolean> {
+export function reconcileSingleSeasonHubEpisodeCount(params: {
+  hubEpisodeCount?: number | null;
+  totalMetaEpisodes?: number | null;
+  status?: string | null;
+  nextAiringEpisode?: number | null;
+  maxProviderEpisodes?: number | null;
+}): number {
+  const hub = Number(params.hubEpisodeCount) || 0;
+  const meta = Number(params.totalMetaEpisodes) || 0;
+  const prov = Number(params.maxProviderEpisodes) || 0;
+  const nextAiring = Number(params.nextAiringEpisode) || 0;
+  const isReleasing = /releasing|currently\s+airing/i.test(String(params.status || ''));
+  if (isReleasing && nextAiring > 1) {
+    return Math.max(nextAiring - 1, hub, prov);
+  }
+  return Math.max(hub, meta, prov);
+}
+
+export function getCategorizedServerReliabilityRank(item: Partial<CategorizedServerItem>): number {
+  const prov = String(item?.provider || '').toLowerCase();
+  const srvName = String(item?.railwayServerName || item?.name || '').toLowerCase();
+  const embedUrl = String(item?.embedUrl || '').toLowerCase();
+  const isIframe = item?.playbackType === 'iframe';
+  const isCf = item?.status === 'cloudflare_protected' || Boolean((item as any)?.cloudflareProtected);
+
+  if (isCf || /gdmirror|gd_mirror|gd-mirror|upns|cloudy|drive\.google/.test(`${prov} ${srvName} ${embedUrl}`)) {
+    return 90;
+  }
+  // Known dead / frequently 404 nekotube.cc hosts pushed behind healthy streams (never dropped)
+  if (prov === 'megaplay' || prov.startsWith('megaplay:') || srvName.includes('megaplay')) {
+    return isIframe ? 84 : 74;
+  }
+  if (
+    (prov.startsWith('anikoto') && /(vidstream|hd-2|h-sub|turbo)/i.test(`${prov} ${srvName}`)) ||
+    /\b(h-sub|turbo)\b/i.test(srvName)
+  ) {
+    return isIframe ? 82 : 70;
+  }
+  if (isIframe) {
+    if (/(ravok|abyss|vidhide|filemoon|streamwish|streamtape|mp4upload|zephyr)/i.test(`${prov} ${srvName}`)) {
+      return 35;
+    }
+    return 45;
+  }
+  if (prov.includes('reanime') || srvName.includes('reanime')) return 5;
+  if (prov.startsWith('anikoto') && /vidplay/i.test(`${prov} ${srvName}`)) return 6;
+  if (prov.startsWith('zokoanime')) return 8;
+  if (prov.startsWith('desidub')) return 9;
+  if (prov.includes('animesalt') || /(ravok|abyss)/i.test(srvName)) return 10;
+  if (/(anipm|animeheaven|animegg|tooniboy|mmani|animedunya|kaa|zephyrix|zanix)/i.test(`${prov} ${srvName}`)) return 14;
+  return 22;
+}
+
+export function rankCategorizedServerItems<T extends Partial<CategorizedServerItem>>(items: T[]): T[] {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? [...items] : [];
+  return items
+    .map((item, idx) => ({ item, idx, rank: getCategorizedServerReliabilityRank(item) }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+    .map((entry) => entry.item);
+}
+
+/** Lightweight playability probe used ONLY during automatic failover/selection (rejects HTML errors & dead 404 HLS variant/segments). */
+export async function verifyPlayableStreamResult(candidate: any): Promise<boolean> {
   if (!candidate || candidate.unavailable) return false;
   const rawUrl = String(candidate.streamUrl || '').trim();
   if (!rawUrl) return false;
   if (candidate.playbackMode === 'iframe') return true;
 
-  let targetUrl = rawUrl;
-  if (rawUrl.startsWith('/api/anivault/proxy/hls')) {
-    try {
-      const u = new URL(rawUrl, 'http://localhost');
-      const inner = u.searchParams.get('url');
-      if (inner && /^https?:\/\//i.test(inner)) targetUrl = inner;
-      else return true;
-    } catch {
-      return true;
+  const unwrapProxyUrl = (u: string): { url: string; ref?: string } => {
+    if (u.startsWith('/api/anivault/proxy/hls')) {
+      try {
+        const parsed = new URL(u, 'http://localhost');
+        const inner = parsed.searchParams.get('url');
+        const ref = parsed.searchParams.get('ref') || undefined;
+        if (inner && /^https?:\/\//i.test(inner)) return { url: inner, ref };
+      } catch {}
     }
-  } else if (!/^https?:\/\//i.test(targetUrl)) {
+    return { url: u };
+  };
+
+  const unwrapped = unwrapProxyUrl(rawUrl);
+  const targetUrl = unwrapped.url;
+  if (!/^https?:\/\//i.test(targetUrl)) {
     return true;
   }
 
-  try {
-    const res = await fetch(targetUrl, {
-      method: 'GET',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        Range: 'bytes=0-255',
-      },
-      signal: AbortSignal.timeout(2500),
-    });
-    const ct = String(res.headers.get('content-type') || '').toLowerCase();
-    let sample = '';
-    if (res.body) {
+  const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  const baseHeaders: Record<string, string> = { 'User-Agent': ua };
+  if (unwrapped.ref) baseHeaders.Referer = unwrapped.ref;
+
+  const readPrefix = async (url: string, maxBytes: number, rangeHeader?: string): Promise<{ status: number; ct: string; text: string } | null> => {
+    try {
+      const headers = { ...baseHeaders, ...(rangeHeader ? { Range: rangeHeader } : {}) };
+      const res = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(1600) });
+      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      let text = '';
+      if (res.body) {
+        try {
+          const reader = res.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          const deadline = Date.now() + 900;
+          while (total < maxBytes && Date.now() < deadline) {
+            const r = await Promise.race([
+              reader.read(),
+              new Promise<{ done: true; value?: undefined }>((resolve) => setTimeout(() => resolve({ done: true }), 700)),
+            ]);
+            if (r.done || !r.value) break;
+            chunks.push(r.value);
+            total += r.value.byteLength;
+          }
+          await reader.cancel().catch(() => {});
+          if (chunks.length > 0) {
+            text = Buffer.concat(chunks).slice(0, maxBytes).toString('utf8');
+          }
+        } catch {}
+      }
+      return { status: res.status, ct, text };
+    } catch {
+      return null;
+    }
+  };
+
+  const first = await readPrefix(targetUrl, 4096);
+  if (!first) return true; // Network glitch/timeout during probe should not blindly fail otherwise valid URL
+  const sampleLow = first.text.trimStart().toLowerCase();
+  if (first.status >= 400 && first.status !== 403 && first.status !== 405) return false;
+  if (sampleLow.startsWith('<!doctype') || sampleLow.startsWith('<html')) return false;
+  if (first.ct.includes('text/html') && !sampleLow.startsWith('#extm3u')) return false;
+
+  if (sampleLow.startsWith('#extm3u')) {
+    let mediaText = first.text;
+    let mediaBase = targetUrl;
+    const lines = mediaText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const variantLine = lines.find((l) => !l.startsWith('#') && /\.m3u8(?:$|\?)/i.test(l));
+    if (variantLine) {
       try {
-        const reader = res.body.getReader();
-        let readTimer: ReturnType<typeof setTimeout> | null = null;
-        const r = await Promise.race([
-          reader.read().finally(() => {
-            if (readTimer) clearTimeout(readTimer);
-          }),
-          new Promise<{ value?: Uint8Array }>((resolve) => {
-            readTimer = setTimeout(() => resolve({}), 800);
-          }),
-        ]);
-        if (r?.value) sample = Buffer.from(r.value.slice(0, 128)).toString('utf8').trimStart().toLowerCase();
-        await reader.cancel().catch(() => {});
+        const variantUrl = new URL(variantLine, targetUrl).toString();
+        const child = await readPrefix(variantUrl, 4096);
+        if (child) {
+          if (child.status >= 400 && child.status !== 403 && child.status !== 405) return false;
+          const childLow = child.text.trimStart().toLowerCase();
+          if (childLow.startsWith('<!doctype') || childLow.startsWith('<html')) return false;
+          mediaText = child.text;
+          mediaBase = variantUrl;
+        }
       } catch {}
     }
-    if (res.status >= 400 && res.status !== 403 && res.status !== 405) return false;
-    if (sample.startsWith('<!doctype') || sample.startsWith('<html')) return false;
-    if (ct.includes('text/html') && !sample.startsWith('#extm3u')) return false;
-    return true;
-  } catch {
-    return true;
+
+    const mediaLines = mediaText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const segLine = mediaLines.find((l) => !l.startsWith('#') && !/\.m3u8(?:$|\?)/i.test(l));
+    if (segLine) {
+      try {
+        const segUrl = unwrapProxyUrl(new URL(segLine, mediaBase).toString()).url;
+        const segProbe = await fetch(segUrl, {
+          method: 'GET',
+          headers: { ...baseHeaders, Range: 'bytes=0-63' },
+          signal: AbortSignal.timeout(1300),
+        });
+        await segProbe.body?.cancel().catch(() => {});
+        if (segProbe.status === 404 || segProbe.status === 410 || segProbe.status >= 500) {
+          return false;
+        }
+      } catch {}
+    }
   }
+  return true;
 }
 
 export function validateDirectEmbedFallbackRequest(input: {

@@ -15,7 +15,12 @@ import {
   normalizeRenimeLanguage,
   parseDeclaredRenimeSeasonInfo,
 } from '../server/renimeClient';
-import { aniVaultGetCategorizedServers } from '../server/anivaultClient';
+import {
+  aniVaultGetCategorizedServers,
+  reconcileSingleSeasonHubEpisodeCount,
+  rankCategorizedServerItems,
+} from '../server/anivaultClient';
+import { shouldHoldPlaybackErrorState } from '../src/lib/watchServerSelection';
 import {
   detectLanguageAndCategory,
   default as animeProvider,
@@ -881,5 +886,115 @@ describe('AnOvA Permanent Season-wise & Episode-wise Dub/Server Fix Suite', () =
     assert.equal(cleaned[1].number, 1);
     assert.equal(cleaned[1].seasonEpisodeNumber, 1);
     assert.equal(cleaned[1].episodeNumber, 58);
+  });
+
+  it('20. Reconciles single-season incomplete hub episode count (Firefly Wedding 8->12) and caps ongoing releasing shows to aired count', () => {
+    assert.equal(
+      reconcileSingleSeasonHubEpisodeCount({
+        hubEpisodeCount: 8,
+        totalMetaEpisodes: 12,
+        status: 'FINISHED',
+      }),
+      12
+    );
+    assert.equal(
+      reconcileSingleSeasonHubEpisodeCount({
+        hubEpisodeCount: 8,
+        totalMetaEpisodes: 24,
+        status: 'RELEASING',
+        nextAiringEpisode: 10,
+      }),
+      9
+    );
+
+    const singleSeasonAligned = buildValidSeasonList(
+      { id: '205909', anilistId: 205909, title: 'Firefly Wedding', format: 'TV', episodes: 12, season_year: 2026 },
+      [
+        {
+          id: '205909',
+          anilistId: 205909,
+          title: 'Firefly Wedding',
+          format: 'TV',
+          episodes: 8,
+          seasonNumber: 1,
+          isInternalSeasonHub: true,
+        },
+      ],
+      '205909'
+    );
+    assert.equal(singleSeasonAligned.length, 1);
+    assert.equal(singleSeasonAligned[0].episodes, 12);
+  });
+
+  it('21. shouldHoldPlaybackErrorState blocks premature Stream Unavailable while settling, discovering, or auto-selecting fallback streams', () => {
+    assert.equal(
+      shouldHoldPlaybackErrorState({
+        isAnimeInfoSettled: false,
+        isCheckingServers: false,
+        isResolvingSdkStream: false,
+        isLoadingDbEpisode: false,
+        isAniVaultSwitching: null,
+        switchingProviderId: null,
+        aniVaultServersLoading: false,
+      }),
+      true
+    );
+    assert.equal(
+      shouldHoldPlaybackErrorState({
+        isAnimeInfoSettled: true,
+        isCheckingServers: false,
+        isResolvingSdkStream: false,
+        isLoadingDbEpisode: false,
+        isAniVaultSwitching: null,
+        switchingProviderId: null,
+        aniVaultServersLoading: true,
+      }),
+      true
+    );
+    assert.equal(
+      shouldHoldPlaybackErrorState({
+        isAnimeInfoSettled: true,
+        isCheckingServers: false,
+        isResolvingSdkStream: false,
+        isLoadingDbEpisode: false,
+        isAniVaultSwitching: null,
+        switchingProviderId: null,
+        aniVaultServersLoading: false,
+        hasAvailableFallbackServers: true,
+        isManualSelection: false,
+      }),
+      true
+    );
+    assert.equal(
+      shouldHoldPlaybackErrorState({
+        isAnimeInfoSettled: true,
+        isCheckingServers: false,
+        isResolvingSdkStream: false,
+        isLoadingDbEpisode: false,
+        isAniVaultSwitching: null,
+        switchingProviderId: null,
+        aniVaultServersLoading: false,
+        hasAvailableFallbackServers: true,
+        hasExplicitPlayerError: true,
+      }),
+      false
+    );
+  });
+
+  it('22. rankCategorizedServerItems places working healthy streams before MegaPlay/Vidstream/CF without dropping any server', () => {
+    const input = [
+      { id: 'megaplay-dub', name: 'MegaPlay', provider: 'megaplay', playbackType: 'hls' as const },
+      { id: 'anikoto-vidstream-2-dub', name: 'Vidstream-2', provider: 'anikoto:Vidstream-2', playbackType: 'hls' as const },
+      { id: 'kaa-cf', name: 'KAA CF', provider: 'anivexa:kaa', playbackType: 'iframe' as const, status: 'cloudflare_protected' as const },
+      { id: 'anikoto-vidplay-dub', name: 'VidPlay', provider: 'anikoto:VidPlay', playbackType: 'hls' as const },
+      { id: 'zoko-dub', name: 'ZokoAnime', provider: 'zokoanime:english', playbackType: 'hls' as const },
+      { id: 'reanime-hd1', name: 'ReAnime HD-1', provider: 'anivexa:reanime', playbackType: 'hls' as const },
+    ];
+    const ranked = rankCategorizedServerItems(input);
+    assert.equal(ranked.length, input.length);
+    assert.deepEqual(
+      ranked.map((s) => s.id),
+      ['reanime-hd1', 'anikoto-vidplay-dub', 'zoko-dub', 'anikoto-vidstream-2-dub', 'megaplay-dub', 'kaa-cf']
+    );
   });
 });

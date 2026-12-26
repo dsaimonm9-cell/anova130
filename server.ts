@@ -22,6 +22,7 @@ import {
   aniVaultGetEpisodes,
   aniVaultGetCategorizedServers,
   aniVaultResolveServerStream,
+  verifyPlayableStreamResult,
   aniVaultGetEpisodeDownloads,
   verifyDirectDownloadCandidate,
   verifySignedDownloadToken,
@@ -1885,26 +1886,56 @@ async function startServer() {
         return type === 'dub' ? { category: 'englishDub', lang: 'english' } : { category: 'sub', lang: 'japanese' };
       })();
 
-      let avStream = await aniVaultResolveServerStream({
-        id,
-        title,
-        aliases,
-        format,
-        malId,
-        anilistId,
-        ep: episode,
-        season,
-        type,
-        provider: railwayProv,
-        category: langFromProvOrReq.category,
-        lang: langFromProvOrReq.lang,
-      }).catch(() => null);
+      const isPrimarySubOrEng = !requestedProvider && (langFromProvOrReq.category === 'sub' || langFromProvOrReq.category === 'englishDub');
+      const initialCatPromise = !requestedProvider
+        ? aniVaultGetCategorizedServers({ id, title, aliases, format, malId, anilistId, ep: episode, season, type }).catch(() => null)
+        : Promise.resolve(null);
+
+      let avStream = requestedProvider
+        ? await aniVaultResolveServerStream({
+            id,
+            title,
+            aliases,
+            format,
+            malId,
+            anilistId,
+            ep: episode,
+            season,
+            type,
+            provider: railwayProv,
+            category: langFromProvOrReq.category,
+            lang: langFromProvOrReq.lang,
+          }).catch(() => null)
+        : isPrimarySubOrEng
+        ? await Promise.race([
+            aniVaultResolveServerStream({
+              id,
+              title,
+              aliases,
+              format,
+              malId,
+              anilistId,
+              ep: episode,
+              season,
+              type,
+              provider: 'zokoanime',
+              category: langFromProvOrReq.category,
+              lang: langFromProvOrReq.lang,
+            }).catch(() => null),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
+          ])
+        : null;
+
+      if (avStream && !('unavailable' in avStream) && avStream.streamUrl && !requestedProvider) {
+        const isPlayable = await verifyPlayableStreamResult(avStream).catch(() => true);
+        if (!isPlayable) avStream = null;
+      }
 
       let discoveredAvailableAudio: string[] | null = null;
 
-      // Smart non-strict fallback: if default megaplay lookup fails, resolve from categorized Sub/Dub/Multi-Audio servers
+      // Smart non-strict fallback: resolve from reliability-ranked categorized Sub/Dub/Multi-Audio servers (shared in-flight with frontend)
       if ((!avStream || 'unavailable' in avStream || !avStream.streamUrl) && !isStrict && !requestedProvider) {
-        const avServers = await aniVaultGetCategorizedServers({ id, title, aliases, format, malId, anilistId, ep: episode, season, type }).catch(() => null);
+        const avServers = await initialCatPromise;
         if (reqAbort.signal.aborted || res.writableEnded) return;
         if (avServers && avServers.categories) {
           const langsAvail: string[] = [];
@@ -1942,11 +1973,11 @@ async function startServer() {
             }
           }
 
-          // Prefer HLS/MP4 candidates first, then embeds
+          // Prefer ranked non-CF HLS/MP4 candidates first, then non-CF embeds
           const sortedCandidates = [
-            ...candidatePool.filter((c) => c.playbackType !== 'iframe'),
-            ...candidatePool.filter((c) => c.playbackType === 'iframe'),
-          ].slice(0, 5);
+            ...candidatePool.filter((c) => c.playbackType !== 'iframe' && c.status !== 'cloudflare_protected' && !c.cloudflareProtected),
+            ...candidatePool.filter((c) => c.playbackType === 'iframe' && c.status !== 'cloudflare_protected' && !c.cloudflareProtected),
+          ].slice(0, 6);
 
           for (const cand of sortedCandidates) {
             if (reqAbort.signal.aborted || res.writableEnded) return;
@@ -1970,8 +2001,11 @@ async function startServer() {
               downloadUrl: cand.downloadUrl || undefined,
             }).catch(() => null);
             if (resolved && !('unavailable' in resolved) && resolved.streamUrl) {
-              avStream = resolved;
-              break;
+              const playable = await verifyPlayableStreamResult(resolved).catch(() => true);
+              if (playable) {
+                avStream = resolved;
+                break;
+              }
             }
           }
         }

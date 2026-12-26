@@ -101,3 +101,44 @@ export function shouldAllowDirectEmbedFallback(input: {
 
   return { allowed: true };
 }
+
+export function shouldHoldPlaybackErrorState(input: {
+  isAnimeInfoSettled: boolean;
+  isCheckingServers: boolean;
+  isResolvingSdkStream: boolean;
+  isLoadingDbEpisode: boolean;
+  isAniVaultSwitching: boolean | string | null;
+  switchingProviderId: boolean | string | null;
+  aniVaultServersLoading: boolean;
+  hasAvailableFallbackServers?: boolean;
+  isManualSelection?: boolean;
+  hasExplicitPlayerError?: boolean;
+  hasExplicitServerSwitchError?: boolean;
+  hasExplicitAudioSwitchError?: boolean;
+}): boolean {
+  if (
+    !input.isAnimeInfoSettled ||
+    input.isCheckingServers ||
+    input.isResolvingSdkStream ||
+    input.isLoadingDbEpisode ||
+    Boolean(input.isAniVaultSwitching) ||
+    Boolean(input.switchingProviderId) ||
+    input.aniVaultServersLoading
+  ) {
+    return true;
+  }
+
+  // While auto-selection/failover still has candidate servers to try and no terminal error has been finalized, hold loader
+  if (
+    !input.isManualSelection &&
+    !input.hasExplicitPlayerError &&
+    !input.hasExplicitServerSwitchError &&
+    !input.hasExplicitAudioSwitchError &&
+    input.hasAvailableFallbackServers
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
