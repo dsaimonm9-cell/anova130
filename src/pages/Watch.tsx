@@ -35,6 +35,7 @@ import { titlesMatchStrictly, titlesMatchAny, isPlaceholderTitle } from '../lib/
 
 import { getDynamicAnimeFallbackBanner, getDynamicAnimeFallbackPoster } from '../data/verifiedImages';
 import animeProvider from '../services/animeProvider';
+import { aniFlowInventoryCategory, aniFlowSeasonMatches } from '../lib/multiServerEligibility';
 import {
   nextManualSelectionState,
   shouldTriggerAutoFailover,
@@ -4058,6 +4059,160 @@ export function Watch() {
     };
   }, [activeAnime?.title, activeAnime?.englishTitle, activeAnime?.romajiTitle, activeAnime?.japaneseTitle, activeAnime?.alternateTitles, activeAnime?.malId, activeAnime?.mal_id, activeAnime?.anilistId, activeAnime?.al_id, activeAnime?.zanixId, activeAnime?.type, activeAnime?.format, derivedSeasonNumber, zanixMatchedAnimeId, isAnimeInfoSettled, effectiveWatchId, episode, doesUpstreamPayloadMatchLockedAnime]);
 
+
+  // AniFlow discovery: independent, strict-identity, additive server inventory.
+  useEffect(() => {
+    const title = cleanWatchTitle(activeAnime?.title || lockedIdentityRef.current?.title);
+    const anilistId = toPositiveNumericId(activeAnime?.anilistId ?? activeAnime?.al_id ?? lockedIdentityRef.current?.anilistId);
+    const malId = toPositiveNumericId(activeAnime?.malId ?? activeAnime?.mal_id ?? lockedIdentityRef.current?.malId);
+    if (!anilistId || !title) return;
+
+    const epNum = Math.max(1, Number(episode || 1));
+    const seasonNum = Math.max(0, Number(derivedSeasonNumber || 0));
+    const reqRouteKey = `${effectiveWatchId || ''}::s${activeSeasonKeyNum}::${epNum}`;
+    const ctrl = new AbortController();
+    const params = new URLSearchParams({
+      id: String(effectiveWatchId || anilistId),
+      anilistId: String(anilistId),
+      ep: String(epNum),
+      title,
+    });
+    if (malId) params.set('malId', String(malId));
+    if (seasonNum > 0) params.set('season', String(seasonNum));
+
+    fetch(`/api/aniflow/sources?${params.toString()}`, {
+      signal: ctrl.signal,
+      headers: { Accept: 'application/json' },
+    })
+      .then(async (response) => {
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(data?.error || `AniFlow HTTP ${response.status}`);
+        return data;
+      })
+      .then((data) => {
+        const normalize = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (
+          ctrl.signal.aborted ||
+          activeRouteKeyRef.current !== reqRouteKey ||
+          !data?.success ||
+          Number(data.anilistId) !== anilistId ||
+          Number(data.episode) !== epNum ||
+          (malId && data.malId && Number(data.malId) !== malId) ||
+          (data.animeTitle && normalize(data.animeTitle) !== normalize(title)) ||
+          !aniFlowSeasonMatches(seasonNum, data.season) ||
+          !Array.isArray(data.sources) ||
+          data.sources.length === 0
+        ) return;
+
+        const categories = {};
+        const langMap = {
+          en: ['englishDub', 'english'], english: ['englishDub', 'english'],
+          hi: ['hindiDub', 'hindi'], hindi: ['hindiDub', 'hindi'],
+          bn: ['bengaliDub', 'bengali'], bengali: ['bengaliDub', 'bengali'],
+          ko: ['koreanDub', 'korean'], korean: ['koreanDub', 'korean'],
+          ta: ['tamilDub', 'tamil'], tamil: ['tamilDub', 'tamil'],
+          te: ['teluguDub', 'telugu'], telugu: ['teluguDub', 'telugu'],
+          ml: ['malayalamDub', 'malayalam'], malayalam: ['malayalamDub', 'malayalam'],
+        };
+
+        for (const source of data.sources) {
+          if (!source?.id || !source?.url) continue;
+          const sourceCategory = aniFlowInventoryCategory(source);
+          const tracks = Array.isArray(source.audioTracks) ? source.audioTracks : [];
+          const firstTrack = tracks[0] || {};
+          const language = String(firstTrack.lang || firstTrack.language || firstTrack.id || source.language || '').toLowerCase();
+          let category = 'embed';
+          let lang = language || 'unknown';
+          let type = String(source.audio || source.type || 'raw').toLowerCase();
+
+          if (sourceCategory === 'sub') {
+            category = 'sub'; lang = 'japanese'; type = 'sub';
+          } else if (sourceCategory === 'dub' && langMap[language]) {
+            [category, lang] = langMap[language]; type = 'dub';
+          } else if (sourceCategory === 'dub' && String(source.audio || '').toLowerCase() === 'dub') {
+            category = 'englishDub'; lang = 'english'; type = 'dub';
+          }
+
+          const audioTracks = tracks.map((track) => ({
+            id: String(track?.id || track?.lang || ''),
+            name: String(track?.name || track?.label || track?.lang || ''),
+            label: String(track?.label || track?.name || track?.lang || ''),
+            lang: String(track?.lang || track?.language || track?.id || ''),
+            isDefault: Boolean(track?.default),
+          })).filter((track) => track.id && track.lang);
+
+          const subtitles = (Array.isArray(source.subtitles) ? source.subtitles : []).map((track) => ({
+            ...track,
+            lang: String(track.language || track.lang || track.id || 'und'),
+            language: String(track.label || track.language || track.lang || 'Subtitles'),
+            label: String(track.label || track.language || track.lang || 'Subtitles'),
+            default: Boolean(track.default),
+          }));
+
+          const provider = `aniflow:${String(source.id)}`;
+          const server = {
+            id: provider,
+            aniflowServerId: String(source.id),
+            name: String(source.serverName || source.name || source.server || source.id),
+            provider,
+            providerName: 'AniFlow',
+            category,
+            type,
+            lang,
+            audioMode: String(source.audio || source.type || '').toLowerCase(),
+            url: source.url,
+            streamUrl: source.url,
+            embedUrl: source.url,
+            playbackType: 'hls',
+            isHLS: Boolean(source.isHls || /\.m3u8(?:[?#]|$)/i.test(source.url)),
+            quality: source.quality || 'Auto',
+            audioTracks,
+            audioLanguages: audioTracks.map((track) => track.lang),
+            audioLanguagesVerified: false,
+            multilingual: false,
+            subtitles,
+            aniListId: anilistId,
+            malId: data.malId || malId,
+            animeTitle: data.animeTitle || title,
+            episode: epNum,
+            season: data.season ?? seasonNum,
+          };
+          (categories[category] ||= []).push(server);
+        }
+
+        if (!Object.keys(categories).length) return;
+        const incoming = {
+          success: true,
+          animeTitle: data.animeTitle || title,
+          anilistId,
+          malId: data.malId || malId,
+          episode: epNum,
+          season: data.season ?? seasonNum,
+          categories,
+        };
+
+        setAniVaultServers((previous) => {
+          if (
+            ctrl.signal.aborted ||
+            activeRouteKeyRef.current !== reqRouteKey ||
+            (previous?.episode != null && Number(previous.episode) !== epNum)
+          ) return previous;
+          if (!previous?.success || !previous?.categories) return incoming;
+          const merged = animeProvider.mergeServerCategoriesAdditively(previous, incoming);
+          return { ...previous, ...merged, success: true, episode: epNum };
+        });
+      })
+      .catch((error) => {
+        if (error?.name !== 'AbortError') console.warn('[AniFlow] Discovery failed:', error?.message || error);
+      });
+
+    return () => ctrl.abort();
+  }, [
+    effectiveWatchId, activeSeasonKeyNum, derivedSeasonNumber, episode,
+    activeAnime?.title, activeAnime?.malId, activeAnime?.mal_id,
+    activeAnime?.anilistId, activeAnime?.al_id, doesUpstreamPayloadMatchLockedAnime,
+  ]);
+
   // Sync default active AniVault server highlight with ALL discovered language groups cleanly
   useEffect(() => {
     const epNum = Math.max(1, Number(episode || 1));
@@ -4251,6 +4406,90 @@ export function Watch() {
           ...(Array.isArray(lockedIdentityRef.current?.alternateTitles) ? lockedIdentityRef.current.alternateTitles.map((t: any) => cleanWatchTitle(t)) : []),
         ].filter((t): t is string => Boolean(t && !isPlaceholderTitle(t)))));
         const switchFormatVal = activeAnime?.format || activeAnime?.type || lockedIdentityRef.current?.format || lockedIdentityRef.current?.type;
+
+
+        if (String(candidate.provider || '').startsWith('aniflow:')) {
+          const aniflowServerId = String(candidate.aniflowServerId || candidate.provider.slice('aniflow:'.length));
+          const seasonParam = derivedSeasonNumber > 0 ? `&season=${encodeURIComponent(String(derivedSeasonNumber))}` : '';
+          const titleParam = titleStr ? `&title=${encodeURIComponent(titleStr)}` : '';
+          const identityParams = `${malNumeric ? `&malId=${malNumeric}` : ''}${anilistNumeric ? `&anilistId=${anilistNumeric}` : ''}`;
+          const response = await fetch(
+            `/api/sdk/stream?id=${encodeURIComponent(String(effectiveWatchId || anilistNumeric || ''))}&ep=${epNum}${seasonParam}&audio=${encodeURIComponent(targetType)}&provider=${encodeURIComponent(candidate.provider)}&serverId=${encodeURIComponent(aniflowServerId)}${titleParam}${identityParams}`,
+            { signal: ctrl.signal, headers: { Accept: 'application/json' } }
+          );
+          const data = await response.json().catch(() => null);
+          if (ctrl.signal.aborted || reqSeq !== switchSeqRef.current || activeRouteKeyRef.current !== reqRouteKey) return;
+
+          const dataTitle = cleanWatchTitle(data?.animeTitle || data?.title || '');
+          const valid =
+            response.ok &&
+            data?.success &&
+            Number(data.episode) === epNum &&
+            (!anilistNumeric || Number(data.anilistId) === anilistNumeric) &&
+            (!malNumeric || !data.malId || Number(data.malId) === malNumeric) &&
+            (!titleStr || !dataTitle || titlesMatchStrictlyUi(titleStr, dataTitle, data?.format || data?.type)) &&
+            aniFlowSeasonMatches(derivedSeasonNumber, data.season) &&
+            Array.isArray(data.servers) &&
+            Boolean(data.servers[0]?.url);
+
+          if (!valid) {
+            lastErrMsg = data?.error || `${candidate.name} returned a mismatched or unavailable AniFlow stream.`;
+            lastFailedCandidate = candidate;
+            continue;
+          }
+
+          const stream = data.servers[0];
+          const resolvedUrl = String(stream.proxiedUrl || stream.url);
+          const audioTracks = Array.isArray(stream.embeddedAudioTracks) ? stream.embeddedAudioTracks : [];
+          const subtitles = Array.isArray(stream.subtitles) ? stream.subtitles : [];
+
+          if (targetType !== audio && !switchOpts?.isAutoFallback) {
+            skipNextFullResolveRef.current = true;
+            setAudio(targetType);
+          }
+          setActivePlaybackMode(stream.isHLS ? 'hls' : 'iframe');
+          setActiveDownloadUrl('');
+          setActiveDownloads([]);
+          setSelectedServerUrl(resolvedUrl);
+          setVerifiedPlaybackUrl(resolvedUrl);
+          setServer(candidate.provider);
+          setSelectedServerIndex(0);
+          setSdkServers((previous) => {
+            const kept = previous.filter((item) => item.providerId !== candidate.provider);
+            return [{
+              url: resolvedUrl,
+              rawUrl: stream.url,
+              providerId: candidate.provider,
+              audioMode: String(stream.audioMode || targetType),
+              availableLanguages: stream.availableLanguages || [],
+              name: stream.name || candidate.name,
+              label: stream.name || candidate.name,
+              language: targetLang,
+              quality: stream.quality || 'Auto',
+              isHLS: Boolean(stream.isHLS),
+              type: stream.type || 'hls',
+              subtitles,
+              embeddedAudioTracks: audioTracks,
+              audioTracks,
+              audioLanguages: stream.audioLanguages || [],
+              audioLanguagesVerified: Boolean(stream.audioLanguagesVerified),
+              multilingual: Boolean(stream.multilingual),
+            }, ...kept];
+          });
+          setInStreamAudioTracks(audioTracks);
+          const defaultTrack = audioTracks.find((track) => track.isDefault);
+          setActiveInStreamAudioTrackId(defaultTrack?.id ?? audioTracks[0]?.id ?? -1);
+          if (subtitles.length) mergeAndResolveSubtitles(subtitles);
+          setFailedServerUrls((previous) => previous.filter((url) => url !== resolvedUrl));
+          setPlayerError(null);
+          setSdkStreamError(null);
+          setServerSwitchError(null);
+          setIsIframeLoading(true);
+          isIframeLoadingRef.current = true;
+          isManualServerSelectRef.current = true;
+          toast.success(`Switched to ${candidate.name}`);
+          return;
+        }
 
         const res = await api.resolveAniVaultServer({
           id: effectiveWatchId ? String(effectiveWatchId) : undefined,
