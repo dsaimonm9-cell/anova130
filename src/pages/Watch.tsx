@@ -47,6 +47,9 @@ import {
   multiAudioServerSupportsLang,
   categoryToCanonicalLang,
   buildValidSeasonList,
+  getServerProviderScope,
+  getProviderAwareServerDedupeKey,
+  mergeProviderCompletionState,
   type ValidSeasonOption,
 } from '../lib/seasonDubHelper';
 
@@ -758,7 +761,10 @@ const createOptimalHls = (
     options.onLevelsLoaded?.(mappedLevels, hls.currentLevel ?? -1);
 
     const emitAudioTracks = () => {
-      const rawAudioTracks = Array.isArray(hls.audioTracks) ? hls.audioTracks : [];
+      const rawAudioTracks =
+        Array.isArray(hls.audioTracks) && hls.audioTracks.length > 0
+          ? hls.audioTracks
+          : (Array.isArray(data?.audioTracks) ? data.audioTracks : []);
       if (rawAudioTracks.length > 0) {
         const preferredIdx = pickPreferredAudioTrackIndex(rawAudioTracks);
         const preferredTrackId =
@@ -823,8 +829,9 @@ const createOptimalHls = (
     }
   });
 
-  if (HlsCtor.Events.AUDIO_TRACKS_LOADED) {
-    hls.on(HlsCtor.Events.AUDIO_TRACKS_LOADED, (_event: any, data: any) => {
+  const audioTracksUpdatedEvent = HlsCtor.Events.AUDIO_TRACKS_UPDATED || HlsCtor.Events.AUDIO_TRACKS_LOADED;
+  if (audioTracksUpdatedEvent) {
+    hls.on(audioTracksUpdatedEvent, (_event: any, data: any) => {
       const rawAudioTracks = Array.isArray(data?.audioTracks) && data.audioTracks.length > 0
         ? data.audioTracks
         : (Array.isArray(hls.audioTracks) ? hls.audioTracks : []);
@@ -1029,15 +1036,16 @@ export function Watch() {
   const [episode, setEpisode] = useState(initialEp);
   const [activeSeasonOption, setActiveSeasonOption] = useState<ValidSeasonOption | null>(null);
   const effectiveWatchId = activeSeasonOption?.targetId || id;
+  const activeSeasonKeyNum = Number(activeSeasonOption?.seasonNumber || searchParams.get('season') || 1);
   const activeEpisodeRef = useRef(episode);
   activeEpisodeRef.current = Number(episode || 1);
-  const activeRouteKeyRef = useRef(`${effectiveWatchId || ''}::${Number(episode || 1)}`);
-  activeRouteKeyRef.current = `${effectiveWatchId || ''}::${Number(episode || 1)}`;
+  const activeRouteKeyRef = useRef(`${effectiveWatchId || ''}::s${activeSeasonKeyNum}::${Number(episode || 1)}`);
+  activeRouteKeyRef.current = `${effectiveWatchId || ''}::s${activeSeasonKeyNum}::${Number(episode || 1)}`;
 
   useEffect(() => {
     activeEpisodeRef.current = Number(episode || 1);
-    activeRouteKeyRef.current = `${effectiveWatchId || ''}::${Number(episode || 1)}`;
-  }, [effectiveWatchId, episode]);
+    activeRouteKeyRef.current = `${effectiveWatchId || ''}::s${activeSeasonKeyNum}::${Number(episode || 1)}`;
+  }, [effectiveWatchId, activeSeasonKeyNum, episode]);
 
   const [verifiedPlaybackUrl, setVerifiedPlaybackUrl] = useState('');
 
@@ -1415,10 +1423,27 @@ export function Watch() {
     return null;
   };
 
+  const hasCanonicalWatchIds = (candidate: any, routeId?: string | null): boolean => {
+    const rid = String(routeId || '').trim();
+    if (/^zanix-/i.test(rid)) return true;
+    if (!candidate || typeof candidate !== 'object') return false;
+    const hasRealTitle = Boolean(cleanWatchTitle(candidate.title) && !isPlaceholderTitle(candidate.title));
+    if (!hasRealTitle) return false;
+    return Boolean(
+      candidate.anilistId ||
+        candidate.al_id ||
+        candidate.malId ||
+        candidate.mal_id ||
+        candidate.zanixId
+    );
+  };
+
   // Try to pre-fill anime info from location.state, query hints, cache, or fallbackAnimes
   const [anime, setAnime] = useState<any>(() => resolveInitialWatchAnime(id));
   const [baseRouteAnime, setBaseRouteAnime] = useState<any>(() => resolveInitialWatchAnime(id));
-  const [isAnimeInfoSettled, setIsAnimeInfoSettled] = useState<boolean>(() => Boolean(resolveInitialWatchAnime(id)?.title));
+  const [isAnimeInfoSettled, setIsAnimeInfoSettled] = useState<boolean>(() =>
+    hasCanonicalWatchIds(resolveInitialWatchAnime(id), id)
+  );
   const [seasons, setSeasons] = useState<any[]>([]);
 
   // Synchronous placeholders during dynamic loading to ensure user sees controls immediately
@@ -1485,6 +1510,43 @@ export function Watch() {
     () => buildValidSeasonList(baseRouteAnime || activeAnime, seasons, id),
     [baseRouteAnime, activeAnime, seasons, id]
   );
+
+  const lastHandledUrlSeasonRef = React.useRef<string>('');
+  const pendingSeasonSwitchTargetRef = React.useRef<number | null>(null);
+  const lastSyncedTargetSearchRef = React.useRef<string>('');
+  const urlReplaceBurstRef = React.useRef<{ count: number; windowStart: number }>({ count: 0, windowStart: 0 });
+
+  // Sync activeSeasonOption from URL ?season= once per external URL season change (never fight in-page season switching)
+  useEffect(() => {
+    if (validSeasonOptions.length === 0) return;
+    const rawSeasonStr = (searchParams.get('season') || '').trim();
+    const urlSeasonRaw = Number(rawSeasonStr);
+    if (!Number.isFinite(urlSeasonRaw) || urlSeasonRaw < 1) return;
+    const targetS = Math.trunc(urlSeasonRaw);
+
+    if (pendingSeasonSwitchTargetRef.current !== null) {
+      if (targetS !== pendingSeasonSwitchTargetRef.current) {
+        return;
+      }
+      pendingSeasonSwitchTargetRef.current = null;
+    }
+
+    const urlSeasonKey = `${id || ''}::${targetS}`;
+    if (lastHandledUrlSeasonRef.current === urlSeasonKey) return;
+
+    const matched = validSeasonOptions.find((s) => s.seasonNumber === targetS);
+    if (matched) {
+      lastHandledUrlSeasonRef.current = urlSeasonKey;
+      if (!activeSeasonOption || activeSeasonOption.seasonNumber !== matched.seasonNumber) {
+        setActiveSeasonOption(matched);
+        if (matched.episodes && matched.episodes > 0) {
+          setAnime((prev: any) =>
+            prev ? { ...prev, episodes: matched.episodes, seasonNumber: matched.seasonNumber } : prev
+          );
+        }
+      }
+    }
+  }, [validSeasonOptions, searchParams, id]);
 
   const doesUpstreamPayloadMatchLockedAnime = React.useCallback((
     payload: any,
@@ -1664,6 +1726,10 @@ export function Watch() {
       }
 
       setActiveSeasonOption(null);
+      lastHandledUrlSeasonRef.current = '';
+      pendingSeasonSwitchTargetRef.current = null;
+      lastSyncedTargetSearchRef.current = '';
+      urlReplaceBurstRef.current = { count: 0, windowStart: 0 };
       setSeasons([]);
       setSdkSources([]);
       setSdkDiagnostics([]);
@@ -1678,7 +1744,7 @@ export function Watch() {
       const initialAnime = resolveInitialWatchAnime(id);
       setAnime(initialAnime);
       setBaseRouteAnime(initialAnime);
-      setIsAnimeInfoSettled(Boolean(initialAnime?.title && !isPlaceholderTitle(initialAnime.title)));
+      setIsAnimeInfoSettled(hasCanonicalWatchIds(initialAnime, id));
       const initPoster = sanitizePosterUrl(initialAnime?.poster, initialAnime?.title, id);
       const initBanner = sanitizeBannerUrl(initialAnime?.banner, initPoster, initialAnime?.title, id);
       setDisplayedPoster(initPoster);
@@ -2591,13 +2657,14 @@ export function Watch() {
     const titleStr = cleanWatchTitle(activeAnime?.title || lockedIdentityRef.current?.title);
     const malIdVal = toPositiveNumericId(activeAnime?.malId ?? activeAnime?.mal_id ?? lockedIdentityRef.current?.malId);
     const alIdVal = toPositiveNumericId(activeAnime?.anilistId ?? activeAnime?.al_id ?? lockedIdentityRef.current?.anilistId);
-    if (!titleStr && !alIdVal && !malIdVal && !isAnimeInfoSettled) {
+    const isDirectZanix = String(effectiveWatchId || '').toLowerCase().startsWith('zanix-');
+    if (!isDirectZanix && !alIdVal && !malIdVal && !isAnimeInfoSettled) {
       return;
     }
 
     const controller = new AbortController();
     const epNum = Math.max(1, Number(episode || 1));
-    const reqRouteKey = `${effectiveWatchId}::${epNum}`;
+    const reqRouteKey = `${effectiveWatchId}::s${activeSeasonKeyNum}::${epNum}`;
     const reqSeq = ++sdkSourcesReqSeqRef.current;
     const titleParam = titleStr ? `&title=${encodeURIComponent(titleStr)}` : '';
     const formatVal = activeAnime?.type || activeAnime?.format || lockedIdentityRef.current?.type || lockedIdentityRef.current?.format;
@@ -2651,13 +2718,13 @@ export function Watch() {
     const titleStr = cleanWatchTitle(activeAnime?.title || lockedIdentityRef.current?.title);
     const malIdVal = toPositiveNumericId(activeAnime?.malId ?? activeAnime?.mal_id ?? lockedIdentityRef.current?.malId);
     const alIdVal = toPositiveNumericId(activeAnime?.anilistId ?? activeAnime?.al_id ?? lockedIdentityRef.current?.anilistId);
-    if (!titleStr && !alIdVal && !malIdVal && !isAnimeInfoSettled) {
+    if (!alIdVal && !malIdVal && !isAnimeInfoSettled) {
       return;
     }
 
     const controller = new AbortController();
     const epNum = Math.max(1, Number(episode || 1));
-    const reqRouteKey = `${effectiveWatchId}::${epNum}`;
+    const reqRouteKey = `${effectiveWatchId}::s${activeSeasonKeyNum}::${epNum}`;
     const reqSeq = ++sdkStreamReqSeqRef.current;
     const titleParam = titleStr ? `&title=${encodeURIComponent(titleStr)}` : '';
     const formatVal = activeAnime?.format || activeAnime?.type || lockedIdentityRef.current?.format || lockedIdentityRef.current?.type;
@@ -3387,7 +3454,7 @@ export function Watch() {
     setAudioSwitchError(null);
     setServerSwitchError(null);
 
-    const reqRouteKey = `${effectiveWatchId}::${epNum}`;
+    const reqRouteKey = `${effectiveWatchId}::s${activeSeasonKeyNum}::${epNum}`;
     try {
       const res = await fetch(
         `/api/sdk/stream?id=${encodeURIComponent(effectiveWatchId)}&ep=${epNum}&audio=${encodeURIComponent(targetAudio)}&provider=${encodeURIComponent(targetProv)}&strict=1${unitParam}${titleParam}${idHints}`,
@@ -3679,7 +3746,7 @@ export function Watch() {
         ? `&unitUrn=${encodeURIComponent(matchedSource.unitUrn)}`
         : '';
 
-    const reqRouteKey = `${effectiveWatchId}::${epNum}`;
+    const reqRouteKey = `${effectiveWatchId}::s${activeSeasonKeyNum}::${epNum}`;
     try {
       const res = await fetch(
         `/api/sdk/stream?id=${encodeURIComponent(effectiveWatchId)}&ep=${epNum}&audio=${encodeURIComponent(targetAudioForProvider)}&provider=${encodeURIComponent(providerId)}&strict=1&autoLang=1${unitParam}${titleParam}${idHints}`,
@@ -3843,7 +3910,7 @@ export function Watch() {
       zanixMatchedAnimeId ||
       String(activeAnime?.zanixId || lockedIdentityRef.current?.zanixId || searchParams.get('zanixId') || '').trim().replace(/^zanix-/i, '') ||
       (effectiveWatchId && String(effectiveWatchId).toLowerCase().startsWith('zanix-') ? String(effectiveWatchId).slice(6).trim() : '');
-    if (!title && !alNumeric && !malNumeric && !zanixIdVal && !isAnimeInfoSettled) {
+    if (!alNumeric && !malNumeric && !zanixIdVal && !isAnimeInfoSettled) {
       return;
     }
 
@@ -3861,7 +3928,7 @@ export function Watch() {
     ].filter((t): t is string => Boolean(t && !isPlaceholderTitle(t)))));
 
     const epNum = Math.max(1, Number(episode || 1));
-    const reqRouteKey = `${effectiveWatchId || ''}::${epNum}`;
+    const reqRouteKey = `${effectiveWatchId || ''}::s${activeSeasonKeyNum}::${epNum}`;
     const reqSeq = ++catServersReqSeqRef.current;
     const typeMode: 'sub' | 'dub' = audioModeRef.current === 'dub' ? 'dub' : 'sub';
     const ctrl = new AbortController();
@@ -3945,12 +4012,18 @@ export function Watch() {
             for (const dl of [...pDls, ...bDls]) {
               if (dl?.url && !dlMap.has(dl.url)) dlMap.set(dl.url, dl);
             }
+            const completionState = mergeProviderCompletionState(validPrimary, backupData, {
+              isSingleAdapterBackup: Boolean((backupData as any)?.isSingleAdapterBackup),
+              adapterId: (backupData as any)?.adapterId,
+            });
             setAniVaultServers({
               ...validPrimary,
               ...merged,
               episode: epNum,
               backupResolved: true,
-              partial: Boolean(validPrimary.partial && backupData.partial),
+              partial: completionState.partial,
+              incompleteProviders: completionState.incompleteProviders,
+              ...(completionState.providerStatus ? { providerStatus: completionState.providerStatus } : {}),
               episodeDownloads: Array.from(dlMap.values()),
             });
           }
@@ -4058,7 +4131,7 @@ export function Watch() {
     if (!srvItem?.id) return;
     isManualServerSelectRef.current = nextManualSelectionState(isManualServerSelectRef.current, switchOpts);
     const epNum = Math.max(1, Number(episode || 1));
-    const reqRouteKey = `${effectiveWatchId || ''}::${epNum}`;
+    const reqRouteKey = `${effectiveWatchId || ''}::s${activeSeasonKeyNum}::${epNum}`;
     const titleStr = cleanWatchTitle(activeAnime?.title) || String(effectiveWatchId || '');
 
     const catSpec = animeProvider.getClientLanguageSpec(srvItem.lang || srvItem.category);
@@ -4384,24 +4457,28 @@ export function Watch() {
   const partialRetryDoneKeyRef = useRef<string>('');
   const unavailableToastKeyRef = useRef<string>('');
 
+  const aniVaultEpisodeNum = aniVaultServers?.episode !== undefined ? Number(aniVaultServers.episode) : 0;
+  const isAniVaultPartialFlag = aniVaultServers?.partial === true;
+  const isAniVaultBackupResolvedFlag =
+    aniVaultServers?.backupResolved === true || aniVaultBackupResolvedEp === Math.max(1, Number(episode || 1));
+
   // Bounded single background retry whenever aniVaultServers.partial === true so timed-out providers (e.g. ReNime/Anivexa) recover additively
   useEffect(() => {
     const epNum = Math.max(1, Number(episode || 1));
     if (!aniVaultServers || aniVaultServersLoading) return;
-    if (Number(aniVaultServers.episode) !== epNum) return;
-    if (aniVaultServers.backupResolved !== true && aniVaultBackupResolvedEp !== epNum) return;
-    if (aniVaultServers.partial !== true) return;
+    if (aniVaultEpisodeNum !== epNum) return;
+    if (!isAniVaultBackupResolvedFlag) return;
+    if (!isAniVaultPartialFlag) return;
 
     const targetCat = preferredServerCategoryRef.current || (audio === 'dub' ? 'englishDub' : 'sub');
     const cats = aniVaultServers.categories || {};
     const targetPool = targetCat && Array.isArray(cats[targetCat]) ? cats[targetCat] : [];
     const targetWasMissing = Boolean(targetCat && targetCat !== 'embed' && targetCat !== 'raw' && targetPool.length === 0);
 
-    const retryKey = `${effectiveWatchId || ''}::${epNum}`;
+    const retryKey = `${effectiveWatchId || ''}::s${activeSeasonKeyNum}::${epNum}`;
     if (partialRetryDoneKeyRef.current === retryKey) return;
-    partialRetryDoneKeyRef.current = retryKey;
 
-    const reqRouteKey = `${effectiveWatchId || ''}::${epNum}`;
+    const reqRouteKey = `${effectiveWatchId || ''}::s${activeSeasonKeyNum}::${epNum}`;
     const reqSeq = catServersReqSeqRef.current;
     const ctrl = new AbortController();
     let cancelled = false;
@@ -4425,42 +4502,25 @@ export function Watch() {
 
     const timer = setTimeout(async () => {
       if (cancelled || ctrl.signal.aborted || activeRouteKeyRef.current !== reqRouteKey || reqSeq !== catServersReqSeqRef.current) return;
+      partialRetryDoneKeyRef.current = retryKey;
       try {
-        const [retryPrimary, retryBackup] = await Promise.all([
-          api.getAniVaultCategorizedServers(
-            title,
-            epNum,
-            typeMode,
-            {
-              id: effectiveWatchId ? String(effectiveWatchId) : undefined,
-              malId: malNumeric,
-              anilistId: alNumeric,
-              zanixId: zanixIdVal || undefined,
-              format: formatVal ? String(formatVal) : undefined,
-              aliases: aliasesList,
-              season: derivedSeasonNumber,
-            },
-            { signal: ctrl.signal }
-          ).catch(() => null),
-          animeProvider.fetchEpisodeServers(
-            {
-              id: effectiveWatchId,
-              title,
-              englishTitle: activeAnime?.englishTitle || lockedIdentityRef.current?.englishTitle,
-              romajiTitle: activeAnime?.romajiTitle || lockedIdentityRef.current?.romajiTitle,
-              japaneseTitle: activeAnime?.japaneseTitle || lockedIdentityRef.current?.japaneseTitle,
-              alternateTitles: aliasesList,
-              anilistId: alNumeric,
-              malId: malNumeric,
-              type: formatVal,
-              format: formatVal,
-              seasonNumber: derivedSeasonNumber,
-            },
-            epNum,
-            typeMode,
-            { signal: ctrl.signal, season: derivedSeasonNumber }
-          ).catch(() => null),
-        ]);
+        // Issue ONE categorized-servers retry call, then reuse retryPrimary as preloadedCatRes (zero redundant parallel calls)
+        const retryPrimary = await api.getAniVaultCategorizedServers(
+          title,
+          epNum,
+          typeMode,
+          {
+            id: effectiveWatchId ? String(effectiveWatchId) : undefined,
+            malId: malNumeric,
+            anilistId: alNumeric,
+            zanixId: zanixIdVal || undefined,
+            format: formatVal ? String(formatVal) : undefined,
+            aliases: aliasesList,
+            season: derivedSeasonNumber,
+          },
+          { signal: ctrl.signal }
+        ).catch(() => null);
+
         if (cancelled || ctrl.signal.aborted || activeRouteKeyRef.current !== reqRouteKey || reqSeq !== catServersReqSeqRef.current) return;
 
         const validP =
@@ -4469,6 +4529,32 @@ export function Watch() {
           doesUpstreamPayloadMatchLockedAnime(retryPrimary, { expectedTitle: title, expectedAlId: alNumeric, expectedMalId: malNumeric, expectedFormat: formatVal })
             ? retryPrimary
             : null;
+
+        const retryBackup = await animeProvider.fetchEpisodeServers(
+          {
+            id: effectiveWatchId,
+            title,
+            englishTitle: activeAnime?.englishTitle || lockedIdentityRef.current?.englishTitle,
+            romajiTitle: activeAnime?.romajiTitle || lockedIdentityRef.current?.romajiTitle,
+            japaneseTitle: activeAnime?.japaneseTitle || lockedIdentityRef.current?.japaneseTitle,
+            alternateTitles: aliasesList,
+            anilistId: alNumeric,
+            malId: malNumeric,
+            type: formatVal,
+            format: formatVal,
+            seasonNumber: derivedSeasonNumber,
+          },
+          epNum,
+          typeMode,
+          {
+            signal: ctrl.signal,
+            season: derivedSeasonNumber,
+            preloadedCatRes: validP || undefined,
+          }
+        ).catch(() => null);
+
+        if (cancelled || ctrl.signal.aborted || activeRouteKeyRef.current !== reqRouteKey || reqSeq !== catServersReqSeqRef.current) return;
+
         const validB =
           retryBackup?.success &&
           (retryBackup.episode === undefined || Number(retryBackup.episode) === epNum) &&
@@ -4481,6 +4567,16 @@ export function Watch() {
           let next = prev;
           if (validP) next = animeProvider.mergeServerCategoriesAdditively(next, validP);
           if (validB) next = animeProvider.mergeServerCategoriesAdditively(next, validB);
+          const completionState = mergeProviderCompletionState(
+            next,
+            validP || validB,
+            validP
+              ? undefined
+              : {
+                  isSingleAdapterBackup: Boolean((validB as any)?.isSingleAdapterBackup),
+                  adapterId: (validB as any)?.adapterId,
+                }
+          );
           const foundNow = Boolean(targetWasMissing && targetCat && Array.isArray(next?.categories?.[targetCat]) && next.categories[targetCat].length > 0);
           if (foundNow) {
             pendingAniVaultAutoEpRef.current = epNum;
@@ -4489,7 +4585,9 @@ export function Watch() {
             ...next,
             episode: epNum,
             backupResolved: true,
-            partial: false,
+            partial: completionState.partial,
+            incompleteProviders: completionState.incompleteProviders,
+            ...(completionState.providerStatus ? { providerStatus: completionState.providerStatus } : {}),
           };
         });
       } catch {}
@@ -4500,7 +4598,7 @@ export function Watch() {
       clearTimeout(timer);
       ctrl.abort();
     };
-  }, [effectiveWatchId, derivedSeasonNumber, episode, audio, aniVaultServers, aniVaultServersLoading, aniVaultBackupResolvedEp, activeAnime?.title, activeAnime?.englishTitle, activeAnime?.romajiTitle, activeAnime?.japaneseTitle, activeAnime?.alternateTitles, activeAnime?.malId, activeAnime?.mal_id, activeAnime?.anilistId, activeAnime?.al_id, activeAnime?.zanixId, activeAnime?.type, activeAnime?.format, zanixMatchedAnimeId, doesUpstreamPayloadMatchLockedAnime]);
+  }, [effectiveWatchId, derivedSeasonNumber, episode, audio, aniVaultEpisodeNum, isAniVaultPartialFlag, isAniVaultBackupResolvedFlag, aniVaultServersLoading, activeAnime?.title, activeAnime?.englishTitle, activeAnime?.romajiTitle, activeAnime?.japaneseTitle, activeAnime?.alternateTitles, activeAnime?.malId, activeAnime?.mal_id, activeAnime?.anilistId, activeAnime?.al_id, activeAnime?.zanixId, activeAnime?.type, activeAnime?.format, zanixMatchedAnimeId, doesUpstreamPayloadMatchLockedAnime]);
 
   // Preserve selected language group cleanly WITHOUT silent Dub -> Sub fallback
   useEffect(() => {
@@ -5292,7 +5390,13 @@ export function Watch() {
 
   const handleSelectInPageSeason = React.useCallback((seasonOpt: ValidSeasonOption) => {
     if (!seasonOpt || !seasonOpt.targetId) return;
-    if (String(seasonOpt.targetId) === String(effectiveWatchId || '')) return;
+    const currentActiveSeasonNum = activeSeasonOption?.seasonNumber ?? derivedSeasonNumber ?? 1;
+    if (
+      String(seasonOpt.targetId) === String(effectiveWatchId || '') &&
+      seasonOpt.seasonNumber === currentActiveSeasonNum
+    ) {
+      return;
+    }
 
     switchSeqRef.current += 1;
     if (switchAbortRef.current) {
@@ -5313,6 +5417,8 @@ export function Watch() {
     };
     lockedIdentityRef.current = nextHints;
     currentAnimeIdRef.current = seasonOpt.targetId;
+    pendingSeasonSwitchTargetRef.current = seasonOpt.seasonNumber;
+    lastHandledUrlSeasonRef.current = `${id || ''}::${seasonOpt.seasonNumber}`;
     setActiveSeasonOption(seasonOpt);
     setAnime((prev: any) => ({
       ...(prev || {}),
@@ -5329,7 +5435,9 @@ export function Watch() {
     const epTotal = seasonOpt.episodes && seasonOpt.episodes > 0 ? Math.min(seasonOpt.episodes, 500) : 12;
     setEpisodes(
       Array.from({ length: epTotal }).map((_, i) => ({
-        id: `${seasonOpt.targetId}-ep-${i + 1}`,
+        id: `${seasonOpt.targetId}-s${seasonOpt.seasonNumber}-ep-${i + 1}`,
+        seasonNumber: seasonOpt.seasonNumber,
+        seasonEpisodeNumber: i + 1,
         number: i + 1,
         episodeNumber: i + 1,
         title: `Episode ${i + 1}`,
@@ -5344,15 +5452,14 @@ export function Watch() {
     if (preferredServerCategoryRef.current || audioModeRef.current === 'dub') {
       pendingAniVaultAutoEpRef.current = 1;
     }
-  }, [effectiveWatchId]);
+  }, [effectiveWatchId, activeSeasonOption?.seasonNumber, derivedSeasonNumber]);
 
-  // Fetch season relations once per route id (never wipe when switching season tabs in-page)
+  // Fetch season relations once per route id (never wipe when switching season tabs in-page or when URL query sync updates searchParams)
   useEffect(() => {
     if (!id) return;
     if (String(id).startsWith('zanix-')) return;
     const controller = new AbortController();
-    setSeasons([]);
-    const seasonsParams = buildAnimeIdentityQueryParams(identityHints);
+    const seasonsParams = buildAnimeIdentityQueryParams(lockedIdentityRef.current || identityHints);
     const seasonsQs = seasonsParams.toString();
     fetch(`/api/emnex/anime/${encodeURIComponent(id)}/seasons${seasonsQs ? `?${seasonsQs}` : ''}`, { signal: controller.signal })
       .then((r) => (r.ok ? r.json().catch(() => null) : null))
@@ -5363,7 +5470,7 @@ export function Watch() {
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [id, identityHints]);
+  }, [id]);
 
   // Async load anime details and episodes for the active season (route id or in-page activeSeasonOption)
   useEffect(() => {
@@ -5435,16 +5542,24 @@ export function Watch() {
         if (String(currentAnimeIdRef.current) !== targetWatchId) return;
         if (data) {
           const lockedMerged = mergeWithLockedAnimeIdentity(activeHints, data);
+          if (!activeSeasonOption) {
+            setBaseRouteAnime(lockedMerged);
+          }
           setAnime((prev: any) => {
             const merged = mergeWithLockedAnimeIdentity(activeHints || prev, lockedMerged);
             const existingTitle = cleanWatchTitle(prev?.title) || cleanWatchTitle(activeHints?.title);
-            const finalized = existingTitle && !cleanWatchTitle(merged?.title)
+            const finalizedBase = existingTitle && !cleanWatchTitle(merged?.title)
               ? { ...merged, title: existingTitle }
               : merged;
-            if (!activeSeasonOption) {
-              setBaseRouteAnime(finalized);
-            }
-            return finalized;
+            return activeSeasonOption
+              ? {
+                  ...finalizedBase,
+                  seasonNumber: activeSeasonOption.seasonNumber,
+                  ...(activeSeasonOption.episodes && activeSeasonOption.episodes > 0
+                    ? { episodes: activeSeasonOption.episodes, totalEpisodes: activeSeasonOption.episodes }
+                    : {}),
+                }
+              : finalizedBase;
           });
           if (lockedMerged.poster || lockedMerged.banner) {
             await preloadAnimeMedia(lockedMerged.poster, lockedMerged.banner || lockedMerged.poster);
@@ -5454,16 +5569,24 @@ export function Watch() {
           const normalizedShow = await animeProvider.fetchAnimeById(targetWatchId, fallbackTitle, activeHints || undefined).catch(() => null);
           if (!controller.signal.aborted && String(currentAnimeIdRef.current) === targetWatchId && normalizedShow) {
             const lockedMerged = mergeWithLockedAnimeIdentity(activeHints, normalizedShow);
+            if (!activeSeasonOption) {
+              setBaseRouteAnime(lockedMerged);
+            }
             setAnime((prev: any) => {
               const merged = mergeWithLockedAnimeIdentity(activeHints || prev, lockedMerged);
               const existingTitle = cleanWatchTitle(prev?.title) || cleanWatchTitle(activeHints?.title);
-              const finalized = existingTitle && !cleanWatchTitle(merged?.title)
+              const finalizedBase = existingTitle && !cleanWatchTitle(merged?.title)
                 ? { ...merged, title: existingTitle }
                 : merged;
-              if (!activeSeasonOption) {
-                setBaseRouteAnime(finalized);
-              }
-              return finalized;
+              return activeSeasonOption
+                ? {
+                    ...finalizedBase,
+                    seasonNumber: activeSeasonOption.seasonNumber,
+                    ...(activeSeasonOption.episodes && activeSeasonOption.episodes > 0
+                      ? { episodes: activeSeasonOption.episodes, totalEpisodes: activeSeasonOption.episodes }
+                      : {}),
+                  }
+                : finalizedBase;
             });
             if (Array.isArray(normalizedShow.episodes) && normalizedShow.episodes.length > 0) {
               setEpisodes((prev) => (prev && prev.length > 0 ? prev : normalizedShow.episodes));
@@ -5503,7 +5626,7 @@ export function Watch() {
       controller.abort();
       finishTopLoading();
     };
-  }, [effectiveWatchId, activeSeasonOption, identityHints]);
+  }, [effectiveWatchId, activeSeasonOption?.targetId, activeSeasonOption?.seasonNumber]);
 
   useEffect(() => {
     const curAnime = anime || fallbackAnimes.find(a => String(a.id) === String(effectiveWatchId));
@@ -5518,34 +5641,48 @@ export function Watch() {
     };
   }, [anime, episode, effectiveWatchId]);
 
-  const activeEpisodeTotalNum = Number(activeAnime?.episodes?.eps || activeAnime?.episodes?.sub || activeAnime?.episodes || activeAnime?.totalEpisodes || 0);
+  const activeEpisodeTotalNum = Number(
+    (activeSeasonOption?.episodes && activeSeasonOption.episodes > 0 ? activeSeasonOption.episodes : undefined) ??
+      (activeAnime?.episodes?.eps || activeAnime?.episodes?.sub || activeAnime?.episodes || activeAnime?.totalEpisodes || 0)
+  );
   const allEpisodesForList = React.useMemo(() => {
     const knownMetaMax = Number.isFinite(activeEpisodeTotalNum) && activeEpisodeTotalNum > 0 ? Math.min(2000, activeEpisodeTotalNum) : 0;
+    const activeSNum = activeSeasonOption?.seasonNumber || derivedSeasonNumber || 1;
     if (episodes.length > 0) {
       if (knownMetaMax > episodes.length) {
-        const existingNums = new Set(episodes.map((ep: any) => Number(ep.number !== undefined ? ep.number : ep.episodeNumber)));
+        const existingNums = new Set(
+          episodes.map((ep: any) => Number(ep.seasonEpisodeNumber ?? (ep.number !== undefined ? ep.number : ep.episodeNumber)))
+        );
         const padded = [...episodes];
         for (let i = 1; i <= knownMetaMax; i++) {
           if (!existingNums.has(i)) {
             padded.push({
-              id: `${effectiveWatchId}-ep-${i}`,
+              id: `${effectiveWatchId}-s${activeSNum}-ep-${i}`,
+              seasonNumber: activeSNum,
+              seasonEpisodeNumber: i,
               number: i,
               episodeNumber: i,
               title: `Episode ${i}`,
             });
           }
         }
-        return padded.sort((a: any, b: any) => (Number(a.number ?? a.episodeNumber) || 0) - (Number(b.number ?? b.episodeNumber) || 0));
+        return padded.sort(
+          (a: any, b: any) =>
+            (Number(a.seasonEpisodeNumber ?? a.number ?? a.episodeNumber) || 0) -
+            (Number(b.seasonEpisodeNumber ?? b.number ?? b.episodeNumber) || 0)
+        );
       }
       return episodes;
     }
     const fallbackCount = knownMetaMax || 12;
     return Array.from({ length: fallbackCount }).map((_, i) => ({
-      id: `${effectiveWatchId}-ep-${i + 1}`,
+      id: `${effectiveWatchId}-s${activeSNum}-ep-${i + 1}`,
+      seasonNumber: activeSNum,
+      seasonEpisodeNumber: i + 1,
       number: i + 1,
       title: `Episode ${i + 1}`,
     }));
-  }, [episodes, activeEpisodeTotalNum, effectiveWatchId]);
+  }, [episodes, activeEpisodeTotalNum, effectiveWatchId, activeSeasonOption?.seasonNumber, derivedSeasonNumber]);
 
   const totalEpisodesCount = allEpisodesForList.length;
   const totalGroups = Math.max(1, Math.ceil(totalEpisodesCount / 100));
@@ -5559,7 +5696,9 @@ export function Watch() {
 
   const safeGroupIdx = Math.min(Math.max(0, Number.isNaN(currentGroupIdx) ? 0 : currentGroupIdx), totalGroups - 1);
   const displayEpisodesList = searchQuery
-    ? allEpisodesForList.filter((ep: any) => String(ep.number !== undefined ? ep.number : ep.episodeNumber).includes(searchQuery.trim()))
+    ? allEpisodesForList.filter((ep: any) =>
+        String(ep.seasonEpisodeNumber ?? (ep.number !== undefined ? ep.number : ep.episodeNumber)).includes(searchQuery.trim())
+      )
     : allEpisodesForList.slice(safeGroupIdx * 100, (safeGroupIdx + 1) * 100);
 
   useEffect(() => {
@@ -5571,19 +5710,32 @@ export function Watch() {
         : searchParams.get('lang') && audio === 'dub'
         ? searchParams.get('lang')
         : undefined;
+    const seasonToSync =
+      activeSeasonOption?.seasonNumber ??
+      (derivedSeasonNumber && derivedSeasonNumber > 1 ? derivedSeasonNumber : undefined);
     const nextParams = buildAnimeIdentityQueryParams(lockedIdentityRef.current || anime, {
       ep: epNumToSync,
+      season: seasonToSync,
       audio: audio !== 'sub' ? audio : (searchParams.get('audio') === 'sub' ? 'sub' : undefined),
       lang: activeLangParam || undefined,
     });
     const curSlug = searchParams.get('slug');
     if (curSlug) nextParams.set('slug', curSlug);
     const targetSearch = `?${nextParams.toString()}`;
-    if (location.search !== targetSearch) {
-      navigate(`/watch/${encodeURIComponent(id || '')}${targetSearch}`, {
-        replace: true,
-        state: location.state || (anime ? { anime } : undefined),
-      });
+    const targetSyncKey = `${id || ''}::${targetSearch}`;
+    if (location.search !== targetSearch && lastSyncedTargetSearchRef.current !== targetSyncKey) {
+      const now = Date.now();
+      if (now - urlReplaceBurstRef.current.windowStart > 2500) {
+        urlReplaceBurstRef.current = { count: 0, windowStart: now };
+      }
+      if (urlReplaceBurstRef.current.count < 15) {
+        urlReplaceBurstRef.current.count += 1;
+        lastSyncedTargetSearchRef.current = targetSyncKey;
+        navigate(`/watch/${encodeURIComponent(id || '')}${targetSearch}`, {
+          replace: true,
+          state: location.state || (anime ? { anime } : undefined),
+        });
+      }
     }
 
     if (anime) {
@@ -5604,7 +5756,7 @@ export function Watch() {
         updatedAt: Date.now()
       });
     }
-  }, [episode, anime, id, navigate, saveProgress, server, audio, location.search, location.state, searchParams]);
+  }, [episode, anime, id, navigate, saveProgress, server, audio, activeSeasonOption?.seasonNumber, derivedSeasonNumber, selectedDubFilter, location.search, location.state, searchParams]);
 
   useEffect(() => {
     if (anime) {
@@ -6497,21 +6649,21 @@ export function Watch() {
           )}
       </div>
 
-      <div className="max-w-7xl mx-auto w-full max-w-full overflow-x-hidden px-2 sm:px-4">
+      <div className="max-w-7xl mx-auto w-full max-w-full overflow-x-hidden px-3 sm:px-4">
         {/* Controls Bar - Compact & responsive */}
-        <div className="bg-[#090b0f] border-b border-white/10 flex flex-wrap items-center justify-between px-2.5 py-2 sm:px-4 text-xs gap-2 w-full max-w-full overflow-hidden">
+        <div className="bg-transparent border-b border-white/[0.08] flex flex-wrap items-center justify-between py-2.5 text-xs gap-2 w-full max-w-full overflow-hidden">
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-zinc-400 max-w-full min-w-0">
             <button 
               onClick={toggleFullscreen}
               title={isFullscreen ? "Exit Fullscreen" : "Full Screen"}
               className={cn(
-                "min-h-[34px] px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer transition-colors flex items-center gap-1.5 whitespace-nowrap",
+                "min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors flex items-center gap-1.5 whitespace-nowrap",
                 isFullscreen 
-                  ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/55 font-semibold"
-                  : "bg-[#111319] text-zinc-300 border-white/10 hover:border-white/20 hover:text-white"
+                  ? "bg-white text-black border-white font-semibold"
+                  : "bg-[#0c0e13] text-zinc-300 border-white/[0.13] hover:border-white/30 hover:text-white"
               )}
             >
-              {isFullscreen ? <Minimize size={13} className="text-cyan-400" /> : <Maximize size={13} className="text-cyan-400" />}
+              {isFullscreen ? <Minimize size={13} /> : <Maximize size={13} className="text-zinc-400" />}
               <span>{isFullscreen ? "Exit Fullscreen" : "Full Screen"}</span>
             </button>
             {(() => {
@@ -6552,9 +6704,9 @@ export function Watch() {
                   onClick={() => navigate(downloadRoute.to, { state: downloadRoute.state })}
                   data-testid="toolbar-download-btn"
                   title={isMovieTarget ? 'Download Movie' : `Download Episode ${episode}`}
-                  className="min-h-[34px] px-2.5 py-1 rounded-md border text-xs font-medium bg-[#111319] text-zinc-300 border-white/10 hover:border-cyan-500/45 hover:text-cyan-200 hover:bg-cyan-500/10 transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium bg-[#0c0e13] text-zinc-300 border-white/[0.13] hover:border-white/30 hover:text-white hover:bg-[#141720] transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
-                  <Download size={13} className="text-cyan-400" />
+                  <Download size={13} className="text-zinc-400" />
                   <span>Download</span>
                 </button>
               );
@@ -6563,16 +6715,16 @@ export function Watch() {
           
           <div className="flex items-center gap-2 sm:gap-3 text-zinc-400 w-full sm:w-auto justify-between sm:justify-end min-w-0">
             {activeAnime?.type !== 'Trailer' && String(activeAnime?.type).toLowerCase() !== 'movie' && String(activeAnime?.format).toLowerCase() !== 'movie' && (
-              <div className="inline-flex items-center gap-0.5 bg-[#050608] rounded-md p-0.5 border border-white/10">
+              <div className="inline-flex items-center gap-0.5 bg-[#0c0e13] rounded-lg p-0.5 border border-white/[0.13]">
                 <button 
                   onClick={() => navigateEpisode('prev')}
-                  className="min-h-[30px] px-2.5 py-1 rounded text-zinc-300 hover:text-white hover:bg-white/[0.06] transition-colors flex items-center gap-1 font-medium text-xs cursor-pointer whitespace-nowrap"
+                  className="min-h-[30px] px-2.5 py-1 rounded-md text-zinc-300 hover:text-white hover:bg-white/[0.06] transition-colors flex items-center gap-1 font-medium text-xs cursor-pointer whitespace-nowrap"
                 >
                   <ChevronLeft size={13} /> Prev
                 </button>
                 <button 
                   onClick={() => navigateEpisode('next')}
-                  className="min-h-[30px] px-2.5 py-1 rounded text-zinc-300 hover:text-white hover:bg-white/[0.06] transition-colors flex items-center gap-1 font-medium text-xs cursor-pointer whitespace-nowrap"
+                  className="min-h-[30px] px-2.5 py-1 rounded-md text-zinc-300 hover:text-white hover:bg-white/[0.06] transition-colors flex items-center gap-1 font-medium text-xs cursor-pointer whitespace-nowrap"
                 >
                   Next <ChevronRight size={13} />
                 </button>
@@ -6581,10 +6733,10 @@ export function Watch() {
             <button 
               onClick={toggleFavorite}
               className={cn(
-                "min-h-[34px] px-2.5 py-1 rounded-md border transition-colors flex items-center gap-1.5 font-medium text-xs cursor-pointer whitespace-nowrap",
+                "min-h-[34px] px-2.5 py-1 rounded-lg border transition-colors flex items-center gap-1.5 font-medium text-xs cursor-pointer whitespace-nowrap",
                 isFavorited
                   ? "bg-pink-500/10 border-pink-500/35 text-pink-400 hover:text-pink-300"
-                  : "bg-[#111319] border-white/10 text-zinc-300 hover:text-white hover:border-white/20"
+                  : "bg-[#0c0e13] border-white/[0.13] text-zinc-300 hover:text-white hover:border-white/30"
               )}
             >
               <Heart size={13} className={cn("transition-transform duration-200", isFavorited ? "fill-pink-500" : "")} />
@@ -6594,12 +6746,12 @@ export function Watch() {
         </div>
 
         {/* Content Section */}
-        <div className="px-1 sm:px-2 pt-3 pb-6">
-          <div className="mb-3.5 pb-3 border-b border-white/[0.08]">
+        <div className="pt-3 pb-6">
+          <div className="mb-3 pb-2.5 border-b border-white/[0.08]">
             <h1 className="text-base sm:text-lg font-semibold text-white leading-snug tracking-tight line-clamp-2">
               {activeAnime.title}
             </h1>
-            <p className="text-xs font-medium text-cyan-400 mt-0.5">
+            <p className="text-xs font-medium text-zinc-400 mt-0.5">
               {(String(activeAnime?.type).toLowerCase() === 'movie' || String(activeAnime?.format).toLowerCase() === 'movie') ? 'Full Movie' : `Episode ${episode}`}
             </p>
           </div>
@@ -6621,22 +6773,8 @@ export function Watch() {
                     ? animeProvider.extractNormalizedServers(currentEpAv, { type: audio === 'sub' ? 'sub' : 'dub' })
                     : { sub: [], englishDub: [], hindiDub: [], koreanDub: [], embed: [], downloads: [] };
 
-                  const getTrueDedupeKey = (item: any) => {
-                    const normTarget = normalizeServerTargetUrl(item);
-                    const normLang = String(item?.lang || item?.language || '').trim().toLowerCase();
-                    const normPlaybackType = String(item?.playbackType || item?.playbackMode || '').trim().toLowerCase();
-                    const normTrack =
-                      item?.audioTrack !== undefined && item?.audioTrack !== null
-                        ? String(item.audioTrack)
-                        : '';
-                    if (normTarget) {
-                      return `url::${normTarget}::${normLang}::${normPlaybackType}::${normTrack}`;
-                    }
-                    const normId = String(item?.id || '').trim().toLowerCase();
-                    const normProv = String(item?.provider || '').trim().toLowerCase();
-                    const normSrc = String(item?.railwaySource || '').trim().toLowerCase();
-                    return `id::${normId}::${normProv}::${normSrc}::${normLang}::${normPlaybackType}::${normTrack}`;
-                  };
+                  const getTrueDedupeKey = (item: any) =>
+                    getProviderAwareServerDedupeKey(item, normalizeServerTargetUrl);
 
                   const mergeServersNoCap = (...lists: any[][]) => {
                     const out: any[] = [];
@@ -6674,7 +6812,7 @@ export function Watch() {
                       ...Object.keys(normalizedFallback),
                       ...Object.keys(epCustomCats),
                     ])
-                  ).filter((k) => !['all', 'hls', 'downloads', 'episodeDownloads', 'hasSub', 'hasEnglishDub', 'hasHindiDub', 'hasKoreanDub', 'hasTamilDub', 'hasTeluguDub', 'hasMalayalamDub', 'hasKannadaDub', 'hasBengaliDub', 'hasMultiAudio', 'hasUnknownAudio', 'hasRaw', 'rawCount', 'hasEmbed', 'renimeConnected', 'zanixConnected', 'availableDubs', 'dubGroups', 'dubLanguageGroups'].includes(k));
+                  ).filter((k) => !['all', 'hls', 'downloads', 'episodeDownloads', 'hasSub', 'hasEnglishDub', 'hasHindiDub', 'hasKoreanDub', 'hasTamilDub', 'hasTeluguDub', 'hasMalayalamDub', 'hasKannadaDub', 'hasBengaliDub', 'hasMultiAudio', 'hasUnknownAudio', 'hasRaw', 'rawCount', 'hasEmbed', 'renimeConnected', 'zanixConnected', 'availableDubs', 'dubGroups', 'dubLanguageGroups', 'providerStatus', 'incompleteProviders'].includes(k));
 
                   const bucketMap: Record<string, any[]> = {};
                   for (const key of allCatKeys) {
@@ -6710,18 +6848,21 @@ export function Watch() {
                     if (det.langCategory !== 'sub' && det.langCategory !== 'unknownAudio' && det.lang !== 'unknown' && det.lang !== 'japanese') {
                       if (srv.category === 'sub' && det.lang === 'english' && srv.type === 'sub') continue;
                       const srvTarget = normalizeServerTargetUrl(srv);
+                      const srvScope = getServerProviderScope(srv).scope;
                       const srvKey = getTrueDedupeKey({ ...srv, category: det.langCategory, lang: det.lang });
                       const srvPlaybackType = String(srv?.playbackType || srv?.playbackMode || '').trim().toLowerCase();
                       const srvTrack = srv?.audioTrack !== undefined && srv?.audioTrack !== null ? String(srv.audioTrack) : '';
                       const existsInTarget = (bucketMap[det.langCategory] || []).some((x: any) => {
                         if (getTrueDedupeKey(x) === srvKey) return true;
                         const xTarget = normalizeServerTargetUrl(x);
+                        const xScope = getServerProviderScope(x).scope;
                         const xPlaybackType = String(x?.playbackType || x?.playbackMode || '').trim().toLowerCase();
                         const xTrack = x?.audioTrack !== undefined && x?.audioTrack !== null ? String(x.audioTrack) : '';
                         if (
                           srvTarget &&
                           xTarget &&
                           xTarget === srvTarget &&
+                          xScope === srvScope &&
                           String(x.lang || '').toLowerCase() === String(det.lang || '').toLowerCase() &&
                           xPlaybackType === srvPlaybackType &&
                           xTrack === srvTrack
@@ -6982,12 +7123,12 @@ export function Watch() {
                       selectedAniVaultServerObj.name || '',
                       selectedAniVaultServerObj.category || 'sub'
                     ).toLowerCase();
-                    const baseProvRoot = String(selectedAniVaultServerObj.provider || '').split(':')[0].toLowerCase();
+                    const baseProvScope = getServerProviderScope(selectedAniVaultServerObj).scope;
                     const matchesCurrent = (cand: any) => {
                       if (!cand) return false;
                       const cb = formatCleanServerLabel(cand.name || '', cand.category || 'sub').toLowerCase();
-                      const cp = String(cand.provider || '').split(':')[0].toLowerCase();
-                      return (baseSrvName && cb === baseSrvName) || (baseProvRoot && cp === baseProvRoot);
+                      const cpScope = getServerProviderScope(cand).scope;
+                      return (baseSrvName && cb === baseSrvName) || (baseProvScope && cpScope === baseProvScope);
                     };
 
                     const matchingSub = subList.find(matchesCurrent);
@@ -7189,7 +7330,23 @@ export function Watch() {
                         setSelectedDubFilter(cat);
                         if (cat === 'all') return;
                         preferredServerCategoryRef.current = cat;
+                        const canonicalLang = categoryToCanonicalLang(cat);
+                        if (canonicalLang && canonicalLang !== 'unknown') {
+                          preferredInStreamLangRef.current = canonicalLang;
+                        }
                         savePreferredAudioCategory(cat);
+
+                        // If active Multi-Audio HLS stream exposes a matching audio track directly, switch it immediately
+                        if (inStreamAudioTracks.length > 1 && canonicalLang && canonicalLang !== 'unknown') {
+                          const matchingInStream = inStreamAudioTracks.find((trk) => {
+                            const spec = animeProvider.getClientLanguageSpec(trk.lang || trk.label);
+                            return spec?.lang === canonicalLang || trk.lang?.toLowerCase() === canonicalLang || trk.label?.toLowerCase().includes(canonicalLang);
+                          });
+                          if (matchingInStream) {
+                            handleSelectAudioTrack(matchingInStream.id, matchingInStream.label);
+                          }
+                        }
+
                         const opt = dubFilterOptions.find((d) => d.category === cat);
                         const pool = opt && Array.isArray(opt.items) ? opt.items : [];
                         const isCurrentInLang = pool.some((s: any) => s.id === selectedAniVaultServerId);
@@ -7197,6 +7354,7 @@ export function Watch() {
                           handleSwitchAniVaultServer(pool[0], {
                             allowLanguageFallback: true,
                             fallbackPool: pool,
+                            preferredLangOverride: canonicalLang !== 'unknown' ? canonicalLang : undefined,
                           });
                         }
                       }}
@@ -7248,25 +7406,25 @@ export function Watch() {
                   (activeServerEntry?.quality && activeServerEntry.quality !== 'Auto' && activeServerEntry.quality !== 'auto') ||
                   sdkSubtitles.length > 0 ||
                   hlsSubtitleTracks.length > 0) && (
-                <div className="bg-[#090b0f] border border-white/10 rounded-xl p-3 sm:p-4 space-y-3">
+                <div className="bg-transparent sm:bg-[#090b0f] sm:border sm:border-white/[0.08] sm:rounded-xl pt-2 pb-1 sm:p-4 space-y-3 border-t border-white/[0.08]">
                   {/* VIDEO QUALITY SELECTOR (Live HLS Levels + Active Stream Resolution) */}
                   {(hlsLevels.length > 0 || activeHlsAutoQuality || (activeServerEntry?.quality && activeServerEntry.quality !== 'Auto' && activeServerEntry.quality !== 'auto')) && (
                     <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 pb-3 border-b border-white/[0.08] last:pb-0 last:border-b-0">
-                      <div className="flex items-center gap-1.5 sm:w-28 text-zinc-400 font-medium text-[11px] shrink-0">
-                        <Layers size={13} className="text-cyan-400" />
+                      <div className="flex items-center gap-1.5 sm:w-28 text-zinc-400 font-medium text-xs shrink-0">
+                        <Layers size={13} className="text-zinc-400" />
                         <span>Quality</span>
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
                         {hlsLevels.length > 0 ? (
                           <>
                             <button
                               type="button"
                               onClick={() => handleSelectHlsQuality(-1, 'Auto')}
                               className={cn(
-                                "min-h-[32px] px-2.5 py-1 rounded-md font-medium text-xs transition-colors border cursor-pointer flex items-center gap-1 whitespace-nowrap",
+                                "min-h-[34px] px-3 py-1 rounded-lg font-medium text-xs transition-colors border cursor-pointer flex items-center gap-1 whitespace-nowrap",
                                 selectedHlsLevel === -1
-                                  ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-300 font-semibold"
-                                  : "bg-[#111319] text-zinc-300 border-white/10 hover:border-white/20 hover:text-white"
+                                  ? "bg-white border-white text-black font-semibold"
+                                  : "bg-[#0c0e13] text-zinc-300 border-white/[0.13] hover:border-white/30 hover:text-white"
                               )}
                             >
                               <span>Auto{selectedHlsLevel === -1 && activeHlsAutoQuality ? ` (${activeHlsAutoQuality})` : ''}</span>
@@ -7279,10 +7437,10 @@ export function Watch() {
                                   type="button"
                                   onClick={() => handleSelectHlsQuality(lvl.index, lvl.label)}
                                   className={cn(
-                                    "min-h-[32px] px-2.5 py-1 rounded-md font-medium text-xs transition-colors border cursor-pointer whitespace-nowrap",
+                                    "min-h-[34px] px-3 py-1 rounded-lg font-medium text-xs transition-colors border cursor-pointer whitespace-nowrap",
                                     isLvlActive
-                                      ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-300 font-semibold"
-                                      : "bg-[#111319] text-zinc-300 border-white/10 hover:border-white/20 hover:text-white"
+                                      ? "bg-white border-white text-black font-semibold"
+                                      : "bg-[#0c0e13] text-zinc-300 border-white/[0.13] hover:border-white/30 hover:text-white"
                                   )}
                                 >
                                   {lvl.label}
@@ -7293,7 +7451,7 @@ export function Watch() {
                         ) : (
                           <>
                             {activeHlsAutoQuality && (
-                              <span className="min-h-[32px] inline-flex items-center px-2.5 py-1 rounded-md font-medium text-xs border bg-cyan-500/10 text-cyan-300 border-cyan-500/35 whitespace-nowrap">
+                              <span className="min-h-[34px] inline-flex items-center px-3 py-1 rounded-lg font-semibold text-xs border bg-white text-black border-white whitespace-nowrap">
                                 Auto ({activeHlsAutoQuality})
                               </span>
                             )}
@@ -7315,10 +7473,10 @@ export function Watch() {
                                       toast.info(`Quality switched to ${srv.quality}`);
                                     }}
                                     className={cn(
-                                      "min-h-[32px] px-2.5 py-1 rounded-md font-medium text-xs transition-colors border cursor-pointer whitespace-nowrap",
+                                      "min-h-[34px] px-3 py-1 rounded-lg font-medium text-xs transition-colors border cursor-pointer whitespace-nowrap",
                                       isQActive
-                                        ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-300 font-semibold"
-                                        : "bg-[#111319] text-zinc-300 border-white/10 hover:border-white/20 hover:text-white"
+                                        ? "bg-white border-white text-black font-semibold"
+                                        : "bg-[#0c0e13] text-zinc-300 border-white/[0.13] hover:border-white/30 hover:text-white"
                                     )}
                                   >
                                     {srv.quality}
@@ -7353,11 +7511,11 @@ export function Watch() {
                     }
                     return (
                       <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
-                        <div className="flex items-center gap-1.5 sm:w-28 text-zinc-400 font-medium text-[11px] shrink-0">
-                          <Subtitles size={13} className="text-cyan-400" />
+                        <div className="flex items-center gap-1.5 sm:w-28 text-zinc-400 font-medium text-xs shrink-0">
+                          <Subtitles size={13} className="text-zinc-400" />
                           <span>Subtitles</span>
                         </div>
-                        <div className="flex flex-wrap gap-1.5">
+                        <div className="flex flex-wrap gap-2">
                           <button
                             type="button"
                             onClick={() => {
@@ -7369,10 +7527,10 @@ export function Watch() {
                               toast.info('Subtitles disabled');
                             }}
                             className={cn(
-                              "min-h-[32px] px-2.5 py-1 rounded-md font-medium text-xs transition-colors border cursor-pointer whitespace-nowrap",
+                              "min-h-[34px] px-3 py-1 rounded-lg font-medium text-xs transition-colors border cursor-pointer whitespace-nowrap",
                               selectedSubtitleLang === 'off'
-                                ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-300 font-semibold"
-                                : "bg-[#111319] text-zinc-300 border-white/10 hover:border-white/20 hover:text-white"
+                                ? "bg-white border-white text-black font-semibold"
+                                : "bg-[#0c0e13] text-zinc-300 border-white/[0.13] hover:border-white/30 hover:text-white"
                             )}
                           >
                             Off
@@ -7394,10 +7552,10 @@ export function Watch() {
                                   toast.info(`Subtitles: ${sub.label}`);
                                 }}
                                 className={cn(
-                                  "min-h-[32px] px-2.5 py-1 rounded-md font-medium text-xs transition-colors border cursor-pointer whitespace-nowrap",
+                                  "min-h-[34px] px-3 py-1 rounded-lg font-medium text-xs transition-colors border cursor-pointer whitespace-nowrap",
                                   isActiveSub
-                                    ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-300 font-semibold"
-                                    : "bg-[#111319] text-zinc-300 border-white/10 hover:border-white/20 hover:text-white"
+                                    ? "bg-white border-white text-black font-semibold"
+                                    : "bg-[#0c0e13] text-zinc-300 border-white/[0.13] hover:border-white/30 hover:text-white"
                                 )}
                               >
                                 {sub.label}
@@ -7410,7 +7568,7 @@ export function Watch() {
                   })()}
                 </div>
               )}
-              <div className="bg-[#090b0f] border border-white/10 rounded-xl p-3.5 sm:p-4 flex gap-3.5 sm:gap-4 items-start">
+              <div className="bg-[#0c0e13] border border-white/[0.1] rounded-xl p-3.5 sm:p-4 flex gap-3.5 sm:gap-4 items-start">
                 <img 
                   src={sanitizePosterUrl(displayedPoster, activeAnime.title, id)} 
                   alt={activeAnime.title} 
@@ -7422,8 +7580,8 @@ export function Watch() {
                 />
                 <div className="space-y-2 flex-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-300 font-medium">
-                    {activeAnime.type && <span className="bg-[#111319] border border-white/10 px-2 py-0.5 rounded uppercase text-zinc-200">{activeAnime.type}</span>}
-                    {activeAnime.rating && <span className="bg-cyan-500/10 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded">{activeAnime.rating}</span>}
+                    {activeAnime.type && <span className="bg-[#141720] border border-white/[0.1] px-2 py-0.5 rounded-md uppercase text-zinc-200">{activeAnime.type}</span>}
+                    {activeAnime.rating && <span className="bg-white/10 text-white border border-white/15 px-2 py-0.5 rounded-md">{activeAnime.rating}</span>}
                     {activeAnime.status && <span className="text-zinc-400">{activeAnime.status}</span>}
                   </div>
                   <p className="text-zinc-400 text-xs leading-relaxed line-clamp-3">
@@ -7478,47 +7636,12 @@ export function Watch() {
                 </div>
               </div>
             ) : (
-              <div className="bg-[#090b0f] border border-white/10 rounded-xl p-3.5 sm:p-4 flex flex-col max-h-[420px] lg:h-[500px]">
+              <div className="bg-[#0c0e13] border border-white/[0.1] rounded-xl p-3.5 sm:p-4 flex flex-col max-h-[420px] lg:h-[500px]">
                 <div className="flex items-center justify-between mb-2.5">
-                  <h3 className="font-semibold text-xs text-zinc-300 uppercase tracking-wider">
-                    Episodes ({totalEpisodesCount || activeAnime.episodes || 12})
+                  <h3 className="font-semibold text-sm text-white tracking-tight">
+                    Episodes <span className="text-xs text-zinc-400 font-medium">({totalEpisodesCount || activeAnime.episodes || 12})</span>
                   </h3>
                 </div>
-
-                {validSeasonOptions.length >= 2 && (
-                  <div
-                    className="mb-2.5 flex items-center gap-1.5 overflow-x-auto pb-1 custom-scrollbar"
-                    role="tablist"
-                    aria-label="Anime seasons"
-                  >
-                    {validSeasonOptions.map((sOpt) => {
-                      const curAl = toPositiveNumericId(activeAnime?.anilistId ?? activeAnime?.al_id);
-                      const curMal = toPositiveNumericId(activeAnime?.malId ?? activeAnime?.mal_id);
-                      const isActiveSeason =
-                        String(effectiveWatchId || '') === sOpt.targetId ||
-                        Boolean(curAl && sOpt.anilistId && curAl === sOpt.anilistId) ||
-                        Boolean(curMal && sOpt.malId && curMal === sOpt.malId);
-                      return (
-                        <button
-                          key={`season-tab-${sOpt.targetId}-${sOpt.seasonNumber}`}
-                          type="button"
-                          role="tab"
-                          aria-selected={isActiveSeason}
-                          title={sOpt.title}
-                          onClick={() => handleSelectInPageSeason(sOpt)}
-                          className={cn(
-                            "shrink-0 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap",
-                            isActiveSeason
-                              ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/55 font-semibold"
-                              : "bg-[#111319] text-zinc-400 border-white/10 hover:border-white/20 hover:text-white"
-                          )}
-                        >
-                          {sOpt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
                 
                 <div className="mb-3 flex items-center gap-2">
                   <input 
@@ -7526,7 +7649,7 @@ export function Watch() {
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filter episode..." 
-                    className="flex-1 min-w-0 bg-[#111319] text-xs text-white placeholder:text-zinc-500 px-3 py-1.5 rounded-md outline-none border border-white/10 focus:border-cyan-500/50 transition-colors"
+                    className="flex-1 min-w-0 bg-[#080a0e] text-xs text-white placeholder:text-zinc-500 px-3 py-1.5 rounded-lg outline-none border border-white/[0.12] focus:border-white/35 transition-colors"
                   />
                   {totalEpisodesCount > 0 && (
                     <select 
@@ -7537,7 +7660,7 @@ export function Watch() {
                         setCurrentGroupIdx(Number.isFinite(nextIdx) ? nextIdx : 0);
                         if (searchQuery) setSearchQuery('');
                       }}
-                      className="shrink-0 bg-[#111319] text-cyan-300 text-xs font-medium px-2.5 py-1.5 rounded-md border border-white/10 focus:border-cyan-500/50 outline-none cursor-pointer"
+                      className="shrink-0 bg-[#080a0e] text-zinc-200 text-xs font-medium px-2.5 py-1.5 rounded-lg border border-white/[0.12] focus:border-white/35 outline-none cursor-pointer"
                     >
                       {Array.from({ length: totalGroups }).map((_, idx) => {
                         const startEp = idx * 100 + 1;
@@ -7555,17 +7678,17 @@ export function Watch() {
                 <div className="overflow-y-auto pr-1 custom-scrollbar flex-1">
                   <div className="grid grid-cols-5 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-4 gap-1.5">
                     {displayEpisodesList?.map((ep: any) => {
-                      const epNum = Number(ep.number !== undefined ? ep.number : ep.episodeNumber) || 1;
+                      const epNum = Number(ep.seasonEpisodeNumber ?? (ep.number !== undefined ? ep.number : ep.episodeNumber)) || 1;
                       const isSelected = epNum === Number(episode);
                       return (
                         <button
                           key={ep.id || `ep-${epNum}`}
                           onClick={() => setEpisode(epNum)}
                           className={cn(
-                            "min-h-[34px] py-1.5 px-1 rounded-md font-medium text-xs transition-colors flex items-center justify-center border cursor-pointer",
+                            "min-h-[34px] py-1.5 px-1 rounded-lg font-medium text-xs transition-colors flex items-center justify-center border cursor-pointer",
                             isSelected 
-                              ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/55 font-semibold" 
-                              : "bg-[#111319] text-zinc-400 border-white/10 hover:border-white/20 hover:text-white"
+                              ? "bg-white text-black border-white font-semibold" 
+                              : "bg-[#080a0e] text-zinc-400 border-white/[0.12] hover:border-white/30 hover:text-white"
                           )}
                         >
                           {epNum}
@@ -7578,10 +7701,13 @@ export function Watch() {
             )}
           </div>
 
-          {/* Lower Sections: Watch Order, Recommended Anime, and Credits & Metadata */}
+          {/* Lower Sections: Seasons (separate), Watch Order, Recommended Anime, and Credits & Metadata */}
           <AnimeLowerSections
             anime={activeAnime}
             seasons={seasons}
+            seasonOptions={validSeasonOptions}
+            activeSeasonNumber={activeSeasonOption?.seasonNumber ?? derivedSeasonNumber ?? 1}
+            onSelectSeason={handleSelectInPageSeason}
             episodesCount={episodes.length || activeAnime.episodes}
             mode="watch"
           />

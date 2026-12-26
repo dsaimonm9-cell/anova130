@@ -125,21 +125,21 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
   }, [audio]);
 
   return (
-    <div className="bg-[#090b0f] border border-white/10 rounded-xl p-3 sm:p-4 space-y-3">
-      {/* 1. Header + Actual SUB / DUB Toggle */}
+    <div className="bg-transparent sm:bg-[#090b0f] sm:border sm:border-white/[0.08] sm:rounded-xl pt-2 pb-1 sm:p-4 space-y-3.5">
+      {/* 1. Header + Actual SUB / DUB / RAW Toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-2 min-w-0">
-          <h3 className="text-sm font-semibold text-white tracking-tight whitespace-nowrap">
+          <h3 className="text-[15px] sm:text-base font-semibold text-white tracking-tight whitespace-nowrap">
             Servers
           </h3>
           {activeServerName && (
-            <span className="text-[11px] text-zinc-400 truncate hidden sm:inline">
+            <span className="text-xs text-zinc-400 truncate hidden sm:inline">
               · {activeServerName}
             </span>
           )}
         </div>
 
-        <div className="inline-flex items-center bg-[#050608] border border-white/10 rounded-md p-0.5 gap-0.5 shrink-0">
+        <div className="inline-flex items-center bg-[#0c0e13] border border-white/[0.12] rounded-xl p-1 gap-0.5 shrink-0">
           {showSubButton && (
             <button
               type="button"
@@ -147,13 +147,13 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
               disabled={!hasSubAvailable && hasServersPayload && audio !== 'sub'}
               onClick={onSelectSub}
               className={cn(
-                'min-h-[34px] px-2.5 py-1 rounded text-xs flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                'min-h-[34px] px-3 py-1 rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0',
                 audio === 'sub'
-                  ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300 font-semibold'
-                  : 'bg-transparent border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] font-medium'
+                  ? 'bg-white text-black font-semibold shadow-sm'
+                  : 'bg-transparent text-zinc-400 hover:text-white hover:bg-white/[0.04] font-medium'
               )}
             >
-              <Subtitles size={12} />
+              <Subtitles size={13} />
               <span>Sub</span>
             </button>
           )}
@@ -164,13 +164,13 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
               disabled={!hasDubAvailable && hasServersPayload && audio !== 'dub'}
               onClick={onSelectDub}
               className={cn(
-                'min-h-[34px] px-2.5 py-1 rounded text-xs flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                'min-h-[34px] px-3 py-1 rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0',
                 audio === 'dub'
-                  ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300 font-semibold'
-                  : 'bg-transparent border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] font-medium'
+                  ? 'bg-white text-black font-semibold shadow-sm'
+                  : 'bg-transparent text-zinc-400 hover:text-white hover:bg-white/[0.04] font-medium'
               )}
             >
-              <Mic size={12} />
+              <Mic size={13} />
               <span>Dub</span>
             </button>
           )}
@@ -181,10 +181,10 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
               disabled={!hasRawAvailable && hasServersPayload && audio !== 'raw'}
               onClick={onSelectRaw}
               className={cn(
-                'min-h-[34px] px-2.5 py-1 rounded text-xs flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                'min-h-[34px] px-3 py-1 rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0',
                 audio === 'raw'
-                  ? 'bg-amber-500/15 border-amber-500/45 text-amber-300 font-semibold'
-                  : 'bg-transparent border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] font-medium'
+                  ? 'bg-white text-black font-semibold shadow-sm'
+                  : 'bg-transparent text-zinc-400 hover:text-white hover:bg-white/[0.04] font-medium'
               )}
             >
               <span>Raw</span>
@@ -202,13 +202,13 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
       {activeServerAudioTracks.length > 1 && (
         <div
           data-testid="server-audio-tracks-strip"
-          className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1 pb-2.5 border-b border-white/[0.08]"
+          className="flex flex-col sm:flex-row sm:items-center gap-2 pt-0.5 pb-3 border-b border-white/[0.08]"
         >
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400 whitespace-nowrap shrink-0">
-            <Headphones size={13} className="text-cyan-400" />
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 whitespace-nowrap shrink-0">
+            <Headphones size={13} className="text-zinc-300" />
             <span>Audio Track</span>
           </span>
-          <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-0.5 sm:pb-0">
+          <div className="flex flex-wrap items-center gap-1.5">
             {activeServerAudioTracks.map((trk) => (
               <button
                 key={`srv-aud-trk-${trk.key}`}
@@ -216,10 +216,10 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
                 data-testid={`server-audio-track-${trk.key}`}
                 onClick={trk.onSelect}
                 className={cn(
-                  'min-h-[32px] rounded-md border px-2.5 py-1 text-xs whitespace-nowrap shrink-0 transition-colors cursor-pointer',
+                  'min-h-[32px] rounded-lg border px-2.5 py-1 text-xs whitespace-nowrap transition-colors cursor-pointer',
                   trk.isActive
-                    ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300 font-semibold'
-                    : 'bg-[#111319] border-white/10 text-zinc-300 font-medium hover:text-white hover:border-white/20 hover:bg-[#171a22]'
+                    ? 'bg-white border-white text-black font-semibold'
+                    : 'bg-[#0c0e13] border-white/[0.13] text-zinc-300 font-medium hover:text-white hover:border-white/30 hover:bg-[#141720]'
                 )}
               >
                 {trk.label}
@@ -229,11 +229,11 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
         </div>
       )}
 
-      {/* 3. Dub Language Quick-Filter Strip (Actual Available Dub Languages Only; 2nd click on All collapses/expands UI cleanly) */}
+      {/* 3. Dub Language Quick-Filter Strip (Wrapped cleanly on mobile & desktop) */}
       {audio === 'dub' && dubFilterOptions.length > 1 && (
         <div
           data-testid="dub-language-filter-strip"
-          className="flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-0.5"
+          className="flex flex-wrap items-center gap-1.5"
         >
           <button
             type="button"
@@ -252,10 +252,10 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
               }
             }}
             className={cn(
-              'min-h-[32px] rounded-md border px-2.5 py-1 text-xs whitespace-nowrap shrink-0 transition-colors cursor-pointer inline-flex items-center gap-1',
+              'min-h-[32px] rounded-lg border px-2.5 py-1 text-xs whitespace-nowrap transition-colors cursor-pointer inline-flex items-center gap-1',
               activeDubFilter === 'all'
-                ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300 font-semibold'
-                : 'bg-[#111319] border-white/10 text-zinc-400 font-medium hover:text-white hover:border-white/20'
+                ? 'bg-white border-white text-black font-semibold'
+                : 'bg-[#0c0e13] border-white/[0.13] text-zinc-400 font-medium hover:text-white hover:border-white/30'
             )}
           >
             <span>All ({dubFilterOptions.length})</span>
@@ -278,10 +278,10 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
                   onSelectDubFilter(dubOpt.category);
                 }}
                 className={cn(
-                  'min-h-[32px] rounded-md border px-2.5 py-1 text-xs whitespace-nowrap shrink-0 transition-colors cursor-pointer',
+                  'min-h-[32px] rounded-lg border px-2.5 py-1 text-xs whitespace-nowrap transition-colors cursor-pointer',
                   isFilterActive
-                    ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300 font-semibold'
-                    : 'bg-[#111319] border-white/10 text-zinc-400 font-medium hover:text-white hover:border-white/20'
+                    ? 'bg-white border-white text-black font-semibold'
+                    : 'bg-[#0c0e13] border-white/[0.13] text-zinc-400 font-medium hover:text-white hover:border-white/30'
                 )}
               >
                 {dubOpt.label}
@@ -291,14 +291,14 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
         </div>
       )}
 
-      {/* 4. Server Sections (Mobile Horizontal Scroll + Desktop Wrap) */}
+      {/* 4. Server Sections (Compact Multi-Row Wrapped Pills on Mobile & Desktop) */}
       {isLoadingServers && !hasServersPayload ? (
         <div className="py-3 flex items-center gap-2 text-xs text-zinc-300">
-          <RefreshCw size={13} className="animate-spin text-cyan-400" />
+          <RefreshCw size={13} className="animate-spin text-zinc-300" />
           <span>Loading servers for Episode {episode}...</span>
         </div>
       ) : audio === 'dub' && dubFilterOptions.length > 1 && isDubSectionsCollapsed ? null : (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {sections.map((section) => {
             const isEmbedSec = section.key === 'embed';
             const totalEmbeds = section.entries.length;
@@ -309,8 +309,8 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
 
             return (
               <div key={section.key} data-testid={`server-group-${section.key}`}>
-                <div className="flex items-center gap-2.5 mb-1.5">
-                  <span className="text-[11px] font-medium text-zinc-400 whitespace-nowrap">
+                <div className="flex items-center gap-2.5 mb-2.5">
+                  <span className="text-xs font-medium text-zinc-400 whitespace-nowrap">
                     {section.label}
                   </span>
                   <div className="h-px flex-1 bg-white/[0.08]" />
@@ -318,7 +318,7 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
 
                 {visibleEntries.length > 0 ? (
                   <>
-                    <div className="flex flex-nowrap sm:flex-wrap gap-1.5 overflow-x-auto sm:overflow-visible scrollbar-none pb-0.5 sm:pb-0">
+                    <div className="flex flex-wrap gap-2">
                       {visibleEntries.map(({ srvItem, displayLabel }, srvIdx: number) => {
                         const isSelected = selectedServerId === srvItem.id;
                         const isItemBusy = switchingServerId === srvItem.id;
@@ -326,27 +326,16 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
                         const isCfProtected =
                           srvItem.status === 'cloudflare_protected' ||
                           Boolean(srvItem.cloudflareProtected);
-                        const isHlsServer =
-                          !isCfProtected &&
-                          srvItem.playbackType !== 'iframe' &&
-                          srvItem.playbackType !== 'mp4' &&
-                          (srvItem.playbackType === 'hls' ||
-                            section.key === 'sub' ||
-                            (section.key !== 'embed' && section.key !== 'raw'));
-                        const isIframeInTypedSection =
-                          !isCfProtected &&
-                          section.key !== 'embed' &&
-                          srvItem.playbackType === 'iframe';
                         return (
                           <div
                             key={`${section.key}-${srvItem.id}-${srvIdx}`}
                             className={cn(
-                              'inline-flex items-center rounded-md border transition-colors shrink-0',
+                              'inline-flex items-center rounded-lg border transition-colors max-w-full',
                               isSelected
-                                ? 'bg-cyan-500/15 border-cyan-500/55 text-cyan-200'
+                                ? 'bg-white border-white text-black'
                                 : isItemBusy
-                                ? 'bg-[#131824] border-cyan-500/40 text-zinc-200'
-                                : 'bg-[#111319] border-white/10 hover:bg-[#171a22] hover:border-white/20 text-zinc-300 hover:text-white'
+                                ? 'bg-[#141821] border-white/35 text-white'
+                                : 'bg-[#0c0e13] border-white/[0.13] hover:bg-[#141720] hover:border-white/30 text-zinc-200 hover:text-white'
                             )}
                           >
                             <button
@@ -361,41 +350,29 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
                               }
                               onClick={() => onSelectServer(srvItem)}
                               className={cn(
-                                'min-h-[34px] sm:min-h-[36px] inline-flex items-center gap-1.5 text-xs cursor-pointer select-none active:scale-[0.98] whitespace-nowrap py-1.5',
-                                srvDlUrl ? 'pl-2.5 pr-1' : 'px-3',
-                                isSelected ? 'font-semibold text-cyan-200' : 'font-medium'
+                                'min-h-[36px] inline-flex items-center gap-1.5 text-xs cursor-pointer select-none active:scale-[0.98] whitespace-nowrap py-1.5',
+                                srvDlUrl ? 'pl-3 pr-2.5' : 'px-3',
+                                isSelected ? 'font-semibold text-black' : 'font-medium'
                               )}
                             >
                               {isItemBusy && (
                                 <RefreshCw
                                   size={12}
-                                  className="animate-spin shrink-0 text-cyan-400"
+                                  className={cn(
+                                    'animate-spin shrink-0',
+                                    isSelected ? 'text-black' : 'text-zinc-300'
+                                  )}
                                 />
                               )}
                               <span className="whitespace-nowrap">{displayLabel}</span>
                               {isCfProtected && (
-                                <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-400">
+                                <span
+                                  className={cn(
+                                    'text-[10px] font-semibold uppercase tracking-wide',
+                                    isSelected ? 'text-amber-700' : 'text-amber-400'
+                                  )}
+                                >
                                   CF
-                                </span>
-                              )}
-                              {isIframeInTypedSection && (
-                                <span
-                                  className={cn(
-                                    'text-[10px] font-medium uppercase tracking-wide',
-                                    isSelected ? 'text-amber-300/90' : 'text-zinc-400'
-                                  )}
-                                >
-                                  Embed
-                                </span>
-                              )}
-                              {isHlsServer && (
-                                <span
-                                  className={cn(
-                                    'text-[10px] font-medium uppercase tracking-wide',
-                                    isSelected ? 'text-cyan-300/90' : 'text-zinc-500'
-                                  )}
-                                >
-                                  HLS
                                 </span>
                               )}
                             </button>
@@ -409,14 +386,14 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
                                 onClick={(e) => e.stopPropagation()}
                                 title={`Download from ${displayLabel}`}
                                 className={cn(
-                                  'inline-flex items-center gap-1 rounded px-2 py-1 text-[10px] ml-0.5 mr-1 border transition-colors cursor-pointer whitespace-nowrap min-h-[26px]',
+                                  'inline-flex items-center gap-1 pl-2.5 pr-3 py-1.5 text-[11px] font-medium border-l transition-colors cursor-pointer whitespace-nowrap min-h-[36px]',
                                   isSelected
-                                    ? 'border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200'
-                                    : 'border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                                    ? 'border-black/15 text-black/80 hover:text-black'
+                                    : 'border-white/[0.1] text-zinc-400 hover:text-white'
                                 )}
                               >
-                                <Download size={10} />
-                                <span>DL</span>
+                                <Download size={11} className="shrink-0" />
+                                <span>Download</span>
                               </a>
                             )}
                           </div>
@@ -428,7 +405,7 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
                         type="button"
                         data-testid="toggle-all-embeds-btn"
                         onClick={onToggleShowAllEmbeds}
-                        className="mt-1.5 min-h-[32px] text-[11px] font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer inline-flex items-center gap-1"
+                        className="mt-2 min-h-[32px] px-2.5 py-1 rounded-lg border border-white/[0.1] bg-[#0c0e13] hover:border-white/25 text-[11px] font-medium text-zinc-300 hover:text-white transition-colors cursor-pointer inline-flex items-center gap-1"
                       >
                         {showAllEmbeds ? 'Hide extra embeds' : `Show all (${totalEmbeds}) embeds`}
                       </button>
@@ -443,13 +420,13 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
 
           {standaloneDownloads.length > 0 && (
             <div data-testid="server-group-downloads">
-              <div className="flex items-center gap-2.5 mb-1.5">
-                <span className="text-[11px] font-medium text-zinc-400 whitespace-nowrap">
+              <div className="flex items-center gap-2.5 mb-2.5">
+                <span className="text-xs font-medium text-zinc-400 whitespace-nowrap">
                   Downloads
                 </span>
                 <div className="h-px flex-1 bg-white/[0.08]" />
               </div>
-              <div className="flex flex-nowrap sm:flex-wrap gap-1.5 overflow-x-auto sm:overflow-visible scrollbar-none pb-0.5 sm:pb-0">
+              <div className="flex flex-wrap gap-2">
                 {standaloneDownloads.map((dl: any, dlIdx: number) => (
                   <a
                     key={`dl-${dlIdx}`}
@@ -457,9 +434,9 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
                     target="_blank"
                     rel="noopener noreferrer"
                     download
-                    className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-white/10 bg-[#111319] text-zinc-300 hover:bg-[#171a22] hover:border-white/20 hover:text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/[0.13] bg-[#0c0e13] text-zinc-200 hover:bg-[#141720] hover:border-white/30 hover:text-white text-xs font-medium transition-colors whitespace-nowrap"
                   >
-                    <Download size={12} />
+                    <Download size={12} className="text-zinc-400" />
                     <span>{dl.label || dl.serverName || `Download ${dlIdx + 1}`}</span>
                   </a>
                 ))}
@@ -473,9 +450,9 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
       {isBusy && (
         <div
           data-testid="server-switching-status"
-          className="px-3 py-2 rounded-lg bg-[#0d141d] border border-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-2"
+          className="px-3 py-2 rounded-lg bg-[#0c0e13] border border-white/15 text-zinc-200 text-xs font-medium flex items-center gap-2"
         >
-          <RefreshCw size={13} className="animate-spin shrink-0" />
+          <RefreshCw size={13} className="animate-spin shrink-0 text-zinc-300" />
           <span>Switching Episode {episode} stream & audio tracks...</span>
         </div>
       )}
@@ -504,7 +481,7 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
                 type="button"
                 data-testid="server-error-retry-btn"
                 onClick={onRetryFailedServer}
-                className="min-h-[32px] px-2.5 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 text-xs font-medium cursor-pointer whitespace-nowrap flex items-center gap-1.5"
+                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white text-black hover:bg-zinc-200 text-xs font-semibold cursor-pointer whitespace-nowrap flex items-center gap-1.5"
               >
                 <RefreshCw size={12} />
                 Retry
@@ -514,7 +491,7 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
               <button
                 type="button"
                 onClick={onSwitchToSubFallback}
-                className="min-h-[32px] px-2.5 py-1 rounded-md bg-[#111319] hover:bg-[#171a22] border border-white/15 text-zinc-200 text-xs font-medium cursor-pointer whitespace-nowrap"
+                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#0c0e13] hover:bg-[#141720] border border-white/15 text-zinc-200 text-xs font-medium cursor-pointer whitespace-nowrap"
               >
                 Switch to SUB
               </button>
@@ -522,7 +499,7 @@ export const PlayerAudioServerSwitcher: React.FC<PlayerAudioServerSwitcherProps>
             <button
               type="button"
               onClick={onDismissServerError}
-              className="min-h-[32px] text-xs font-medium text-rose-300 hover:text-white px-2.5 py-1 rounded-md bg-rose-500/15 cursor-pointer"
+              className="min-h-[32px] text-xs font-medium text-rose-300 hover:text-white px-2.5 py-1 rounded-lg bg-rose-500/15 cursor-pointer"
             >
               Dismiss
             </button>

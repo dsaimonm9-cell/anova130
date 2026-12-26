@@ -19,11 +19,15 @@ import {
 import { AnimeCard } from './AnimeCard';
 import { sanitizePosterUrl } from '../lib/api';
 import { buildAnimeDetailRoute, buildAnimeWatchRoute } from '../lib/animeNavigation';
+import { isClientCrossoverOrSpinoffNoiseTitle, ValidSeasonOption } from '../lib/seasonDubHelper';
 import { fetchAnimeMetadata, isInvalidImage, markImageUrlFailed } from '../services/animeMetadataService';
 
 interface AnimeLowerSectionsProps {
   anime: any;
   seasons?: any[];
+  seasonOptions?: ValidSeasonOption[];
+  activeSeasonNumber?: number;
+  onSelectSeason?: (seasonOpt: ValidSeasonOption) => void;
   episodesCount?: number;
   mode?: 'detail' | 'watch';
 }
@@ -97,7 +101,7 @@ function deduplicateItems(items: any[]): any[] {
   const out: any[] = [];
   for (const item of items) {
     if (!item) continue;
-    const title = String(item.title || item.titleEnglish || item.titles?.english || item.titles?.romaji || '').trim();
+    const title = String(item.englishTitle || item.titleEnglish || item.titles?.english || item.title || item.titles?.romaji || '').trim();
     const id = String(item.id || item.anilistId || item.al_id || item.malId || item.mal_id || '').trim();
     if (!id || !title || /^anime\s*#?\d+$/i.test(title)) continue;
 
@@ -193,9 +197,13 @@ function WatchOrderThumb({ item }: { item: any }) {
 export function AnimeLowerSections({
   anime,
   seasons = [],
+  seasonOptions = [],
+  activeSeasonNumber,
+  onSelectSeason,
   episodesCount,
   mode = 'detail',
 }: AnimeLowerSectionsProps) {
+  const seasonsScrollRef = useRef<HTMLDivElement | null>(null);
   const watchOrderScrollRef = useRef<HTMLDivElement | null>(null);
   const recScrollRef = useRef<HTMLDivElement | null>(null);
   const [genreFallbackRecs, setGenreFallbackRecs] = useState<any[]>([]);
@@ -245,11 +253,21 @@ export function AnimeLowerSections({
   // Build deduplicated Watch Order / Related Franchise list (ordered Prequels -> Current -> Sequels/Others)
   const watchOrderItems = useMemo(() => {
     const rawCombined = [
-      ...(Array.isArray(seasons) ? seasons : []),
+      ...(Array.isArray(seasons) ? seasons : []).filter((s: any) => !s?.isInternalSeasonHub),
       ...(Array.isArray(anime?.watchOrder) ? anime.watchOrder : []),
       ...(Array.isArray(anime?.relations) ? anime.relations : []),
       ...(Array.isArray(anime?.related) ? anime.related : []),
-    ];
+    ].filter((item: any) => {
+      if (!item || typeof item !== 'object') return false;
+      const rel = String(item.relationType || item.relation || '').trim().toUpperCase();
+      if (rel === 'CHARACTER' || rel === 'ALTERNATIVE' || rel === 'SUMMARY' || rel === 'COMPILATION' || rel === 'ADAPTATION' || rel === 'OTHER' || rel === 'SOURCE') {
+        return false;
+      }
+      if (isClientCrossoverOrSpinoffNoiseTitle(item.title || item.englishTitle || item.romajiTitle)) {
+        return false;
+      }
+      return true;
+    });
     const relatedOnly = deduplicateItems(rawCombined).filter((item) => !isSameAnime(item, anime));
     if (relatedOnly.length === 0) return [];
 
@@ -274,6 +292,15 @@ export function AnimeLowerSections({
 
     return [...prequels, currentEntry, ...sequels, ...others];
   }, [seasons, anime]);
+
+  // Build strictly serial-ordered TV Seasons list (Season 1, Season 2, Season 3...) separate from Watch Order
+  const sortedSeasonCards = useMemo(() => {
+    if (!Array.isArray(seasonOptions) || seasonOptions.length === 0) return [];
+    const excludedFormats = new Set(['MOVIE', 'SPECIAL', 'OVA', 'MUSIC', 'MANGA', 'NOVEL', 'ONE_SHOT']);
+    return [...seasonOptions]
+      .filter((s) => s && Number(s.seasonNumber) >= 1 && !excludedFormats.has(String(s.format || s.type || '').toUpperCase()))
+      .sort((a, b) => Number(a.seasonNumber) - Number(b.seasonNumber));
+  }, [seasonOptions]);
 
   // Build deduplicated Recommended / More Like This list (live API only)
   const recommendedItems = useMemo(() => {
@@ -321,37 +348,162 @@ export function AnimeLowerSections({
 
   return (
     <div className="space-y-8 mt-10">
+      {/* 0. VERIFIED SEASONS (Strictly Serial Order, Separate from Watch Order) */}
+      {sortedSeasonCards.length > 0 && (
+        <section aria-label="Seasons" className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-[15px] sm:text-base font-semibold text-white tracking-tight flex items-center gap-2">
+              <Layers size={17} className="text-[#00e5ff]" />
+              <span>Seasons ({sortedSeasonCards.length})</span>
+            </h3>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => scrollRow(seasonsScrollRef, 'left')}
+                aria-label="Scroll seasons left"
+                className="min-w-[34px] min-h-[32px] px-2.5 py-1.5 rounded-lg bg-[#0c0e13] border border-white/[0.13] text-zinc-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer flex items-center justify-center"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollRow(seasonsScrollRef, 'right')}
+                aria-label="Scroll seasons right"
+                className="min-w-[34px] min-h-[32px] px-2.5 py-1.5 rounded-lg bg-[#0c0e13] border border-white/[0.13] text-zinc-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer flex items-center justify-center"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+
+          <div
+            ref={seasonsScrollRef}
+            className="flex gap-3 overflow-x-auto scrollbar-none scroll-smooth pb-1.5 touch-pan-x"
+          >
+            {sortedSeasonCards.map((sOpt) => {
+              const isSelected = Number(activeSeasonNumber || 1) === Number(sOpt.seasonNumber);
+              const metaLine = [
+                sOpt.year,
+                sOpt.format || 'TV',
+                sOpt.episodes ? `${sOpt.episodes} EP` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ');
+
+              const cardBody = (
+                <>
+                  <div className="w-16 h-22 sm:w-[68px] sm:h-24 rounded-lg overflow-hidden bg-[#060a14] shrink-0 border border-white/10 relative flex items-center justify-center">
+                    <WatchOrderThumb
+                      item={{
+                        id: sOpt.targetId,
+                        anilistId: sOpt.anilistId,
+                        malId: sOpt.malId,
+                        title: sOpt.title || anime?.title,
+                        poster: sOpt.poster || anime?.poster,
+                      }}
+                    />
+                  </div>
+                  <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5 text-left">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5 text-[11px] font-medium">
+                        <span className={isSelected ? 'text-[#00e5ff] font-semibold' : 'text-zinc-300'}>
+                          {sOpt.label || `Season ${sOpt.seasonNumber}`}
+                        </span>
+                        {isSelected && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-white text-black font-semibold leading-none">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      <h4 className="text-xs sm:text-sm font-semibold text-white line-clamp-2 group-hover:text-zinc-200 transition-colors leading-snug">
+                        {sOpt.title || anime?.title}
+                      </h4>
+                    </div>
+                    {metaLine && (
+                      <p className="text-[11px] text-zinc-400 font-medium truncate">
+                        {metaLine}
+                      </p>
+                    )}
+                  </div>
+                </>
+              );
+
+              if (onSelectSeason) {
+                return (
+                  <button
+                    key={`season-card-${sOpt.targetId}-${sOpt.seasonNumber}`}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => onSelectSeason(sOpt)}
+                    className={`w-[240px] sm:w-[270px] shrink-0 flex gap-3 p-2.5 rounded-xl border transition-colors duration-200 group cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#0d1422] border-white/40 ring-1 ring-white/20'
+                        : 'bg-[#0a0c10] border-white/[0.12] hover:border-white/25 hover:bg-[#11141c]'
+                    }`}
+                  >
+                    {cardBody}
+                  </button>
+                );
+              }
+
+              const route =
+                mode === 'watch'
+                  ? buildAnimeWatchRoute(
+                      { ...anime, id: sOpt.targetId, title: sOpt.title || anime?.title, poster: sOpt.poster || anime?.poster },
+                      { ep: 1, season: sOpt.seasonNumber, id: sOpt.targetId, audio: preservedAudio, lang: preservedLang }
+                    )
+                  : buildAnimeDetailRoute({ ...anime, id: sOpt.targetId, title: sOpt.title || anime?.title, poster: sOpt.poster || anime?.poster });
+
+              return (
+                <Link
+                  key={`season-card-${sOpt.targetId}-${sOpt.seasonNumber}`}
+                  to={route.to}
+                  state={route.state}
+                  className={`w-[240px] sm:w-[270px] shrink-0 flex gap-3 p-2.5 rounded-xl border transition-colors duration-200 group ${
+                    isSelected
+                      ? 'bg-[#0d1422] border-white/40 ring-1 ring-white/20'
+                      : 'bg-[#0a0c10] border-white/[0.12] hover:border-white/25 hover:bg-[#11141c]'
+                  }`}
+                >
+                  {cardBody}
+                </Link>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* 1. WATCH ORDER / RELATED ANIME */}
       {watchOrderItems.length > 0 && (
-        <section aria-label="Watch Order and Related Anime" className="space-y-3.5">
+        <section aria-label="Watch Order and Related Anime" className="space-y-3">
           <div className="flex items-center justify-between">
-            <h3 className="text-base sm:text-lg font-black text-white tracking-tight flex items-center gap-2">
-              <Layers size={18} className="text-[#00e5ff]" />
-              <span>Watch Order &amp; Related</span>
+            <h3 className="text-[15px] sm:text-base font-semibold text-white tracking-tight flex items-center gap-2">
+              {mode !== 'watch' && <Layers size={17} className="text-zinc-300" />}
+              <span>{mode === 'watch' ? 'Watch Order' : 'Watch Order & Related'}</span>
             </h3>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => scrollRow(watchOrderScrollRef, 'left')}
                 aria-label="Scroll watch order left"
-                className="p-1.5 rounded-lg bg-[#0c1427] border border-white/10 text-zinc-300 hover:text-white hover:border-[#00d2ff]/50 transition-colors cursor-pointer"
+                className="min-w-[34px] min-h-[32px] px-2.5 py-1.5 rounded-lg bg-[#0c0e13] border border-white/[0.13] text-zinc-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer flex items-center justify-center"
               >
-                <ChevronLeft size={15} />
+                <ChevronLeft size={14} />
               </button>
               <button
                 type="button"
                 onClick={() => scrollRow(watchOrderScrollRef, 'right')}
                 aria-label="Scroll watch order right"
-                className="p-1.5 rounded-lg bg-[#0c1427] border border-white/10 text-zinc-300 hover:text-white hover:border-[#00d2ff]/50 transition-colors cursor-pointer"
+                className="min-w-[34px] min-h-[32px] px-2.5 py-1.5 rounded-lg bg-[#0c0e13] border border-white/[0.13] text-zinc-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer flex items-center justify-center"
               >
-                <ChevronRight size={15} />
+                <ChevronRight size={14} />
               </button>
             </div>
           </div>
 
           <div
             ref={watchOrderScrollRef}
-            className="flex gap-3 sm:gap-3.5 overflow-x-auto scrollbar-none scroll-smooth pb-2 touch-pan-x"
+            className="flex gap-3 overflow-x-auto scrollbar-none scroll-smooth pb-1.5 touch-pan-x"
           >
             {watchOrderItems.map((item, idx) => {
               const isCurrent = Boolean(item.isCurrentViewing);
@@ -367,37 +519,37 @@ export function AnimeLowerSections({
                 item.episodes ? `${item.episodes} EP` : null,
               ]
                 .filter(Boolean)
-                .join(' • ');
+                .join(' · ');
 
               return (
                 <Link
                   key={`wo-${item.id || idx}-${idx}`}
                   to={route.to}
                   state={route.state}
-                  className={`w-[240px] sm:w-[270px] shrink-0 flex gap-3 p-2.5 rounded-2xl border transition-all duration-200 group ${
+                  className={`w-[240px] sm:w-[270px] shrink-0 flex gap-3 p-2.5 rounded-xl border transition-colors duration-200 group ${
                     isCurrent
-                      ? 'bg-[#0f1c3a]/90 border-[#00e5ff]/60 shadow-[0_0_20px_rgba(0,229,255,0.2)]'
-                      : 'bg-[#0b1122]/85 border-white/10 hover:border-[#00d2ff]/50 hover:bg-[#101a35]'
+                      ? 'bg-[#0d1016] border-white/30'
+                      : 'bg-[#0a0c10] border-white/[0.12] hover:border-white/25 hover:bg-[#11141c]'
                   }`}
                 >
-                  <div className="w-16 h-22 sm:w-[68px] sm:h-24 rounded-xl overflow-hidden bg-[#060a14] shrink-0 border border-white/10 relative flex items-center justify-center">
+                  <div className="w-16 h-22 sm:w-[68px] sm:h-24 rounded-lg overflow-hidden bg-[#060a14] shrink-0 border border-white/10 relative flex items-center justify-center">
                     <WatchOrderThumb item={item} />
                   </div>
                   <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5">
                     <div className="space-y-1">
-                      <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider">
-                        <span className="text-zinc-400">{orderIndex}</span>
-                        <span className="text-zinc-600">•</span>
-                        <span className={isCurrent ? 'text-[#00e5ff] font-black' : 'text-cyan-300/90'}>
+                      <div className="flex items-center gap-1.5 text-[11px] font-medium">
+                        <span className="text-zinc-400 tabular-nums">{orderIndex}</span>
+                        <span className="text-zinc-600">·</span>
+                        <span className={isCurrent ? 'text-white font-semibold' : 'text-zinc-300'}>
                           {relBadge}
                         </span>
                       </div>
-                      <h4 className="text-xs sm:text-sm font-bold text-white line-clamp-2 group-hover:text-[#00e5ff] transition-colors leading-snug">
+                      <h4 className="text-xs sm:text-sm font-semibold text-white line-clamp-2 group-hover:text-zinc-200 transition-colors leading-snug">
                         {item.title}
                       </h4>
                     </div>
                     {metaLine && (
-                      <p className="text-[10px] text-zinc-400 font-medium truncate">
+                      <p className="text-[11px] text-zinc-400 font-medium truncate">
                         {metaLine}
                       </p>
                     )}
@@ -443,7 +595,7 @@ export function AnimeLowerSections({
           >
             {recommendedItems.map((rec, idx) => (
               <div
-                key={`rec-${rec.id || idx}-${idx}`}
+                key={`rec-${rec.id || rec.malId || idx}`}
                 className="w-[122px] xs:w-[132px] sm:w-[148px] md:w-[162px] shrink-0"
               >
                 <AnimeCard anime={rec} />

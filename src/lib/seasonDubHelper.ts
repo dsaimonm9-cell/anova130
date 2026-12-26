@@ -61,6 +61,231 @@ export function multiAudioServerSupportsLang(server: any, targetLang: string): b
 }
 
 /**
+ * Extracts canonical provider identity scope so servers from distinct providers
+ * (e.g., anivexa:animesalt vs renime:animesalt, or anivault vs zanix) never deduplicate
+ * each other even when resolving to the same embed/stream URL and audio language.
+ */
+export function getServerProviderScope(item: any): { root: string; scope: string } {
+  const rawProv = String(item?.provider || item?.source || item?.railwaySource || '').trim().toLowerCase();
+  if (!rawProv) return { root: '', scope: '' };
+  const parts = rawProv.split(':').filter(Boolean);
+  const root = parts[0] || '';
+  if (root === 'ext' && parts.length >= 2) {
+    return { root: `ext:${parts[1]}`, scope: parts.slice(0, 3).join(':') };
+  }
+  const scope = parts.length >= 2 && parts[1] ? `${parts[0]}:${parts[1]}` : root;
+  return { root, scope };
+}
+
+/**
+ * Provider-aware deduplication key combining provider identity, target URL (or server ID),
+ * audio language, playback type, and audio track index.
+ */
+export function getProviderAwareServerDedupeKey(
+  item: any,
+  normalizeTargetUrlFn?: (srv: any) => string
+): string {
+  const { scope: provScope } = getServerProviderScope(item);
+  const normTarget = normalizeTargetUrlFn
+    ? normalizeTargetUrlFn(item)
+    : String(item?.streamUrl || item?.embedUrl || item?.url || '').trim().replace(/\/+$/, '').toLowerCase();
+  const normLang = String(item?.lang || item?.language || '').trim().toLowerCase();
+  const normPlaybackType = String(item?.playbackType || item?.playbackMode || '').trim().toLowerCase();
+  const normTrack =
+    item?.audioTrack !== undefined && item?.audioTrack !== null
+      ? String(item.audioTrack).trim().toLowerCase()
+      : '';
+  if (normTarget) {
+    return `url::${provScope}::${normTarget}::${normLang}::${normPlaybackType}::${normTrack}`;
+  }
+  const normId = String(item?.id || '').trim().toLowerCase();
+  const normProv = String(item?.provider || '').trim().toLowerCase();
+  const normSrc = String(item?.railwaySource || '').trim().toLowerCase();
+  const normName = String(item?.name || item?.serverName || item?.server || item?.label || '').trim().toLowerCase();
+  return `id::${provScope}::${normId}::${normProv}::${normSrc}::${normName}::${normLang}::${normPlaybackType}::${normTrack}`;
+}
+
+/**
+ * Merges partial/incomplete provider diagnostics cleanly across initial responses,
+ * single-adapter backups (e.g. anivexa), and background retries without falsely
+ * overwriting partial: true to false when any provider is still incomplete or timed out.
+ */
+export function mergeProviderCompletionState(
+  prevState: any,
+  nextState: any,
+  options?: { isSingleAdapterBackup?: boolean; adapterId?: string }
+): {
+  partial: boolean;
+  incompleteProviders: string[];
+  providerStatus: Record<string, any> | undefined;
+} {
+  const prevStatus =
+    prevState?.providerStatus && typeof prevState.providerStatus === 'object'
+      ? prevState.providerStatus
+      : {};
+  const nextStatus =
+    nextState?.providerStatus && typeof nextState.providerStatus === 'object'
+      ? nextState.providerStatus
+      : {};
+
+  const isStatusComplete = (entry: any) => {
+    const st = String(entry?.status || '').toLowerCase();
+    return st === 'ok' || st === 'complete' || st === 'completed';
+  };
+  const isStatusIncomplete = (entry: any) => {
+    const st = String(entry?.status || '').toLowerCase();
+    return st === 'partial' || st === 'timeout' || st === 'error' || st === 'cooldown';
+  };
+
+  const mergedStatus: Record<string, any> = { ...prevStatus };
+  for (const [k, v] of Object.entries(nextStatus)) {
+    if (isStatusComplete(prevStatus[k]) && isStatusIncomplete(v)) {
+      continue;
+    }
+    mergedStatus[k] = v;
+  }
+
+  const prevInc = Array.isArray(prevState?.incompleteProviders)
+    ? prevState.incompleteProviders.map((p: any) => String(p || '').trim()).filter(Boolean)
+    : [];
+  const nextInc = Array.isArray(nextState?.incompleteProviders)
+    ? nextState.incompleteProviders.map((p: any) => String(p || '').trim()).filter(Boolean)
+    : [];
+
+  let incompleteSet: Set<string>;
+  if (options?.isSingleAdapterBackup) {
+    incompleteSet = new Set(prevInc);
+    const adapterKey = String(options.adapterId || 'anivexa').trim().toLowerCase();
+    if (nextState && nextState.partial === false && nextInc.length === 0) {
+      incompleteSet.delete(adapterKey);
+    } else {
+      for (const p of nextInc) incompleteSet.add(p);
+    }
+  } else if (nextState && (Array.isArray(nextState.incompleteProviders) || nextState.partial !== undefined)) {
+    incompleteSet = new Set<string>(nextInc);
+    // Keep any prior incomplete provider if nextState is older/empty or had no status for it when nextState is partial
+    for (const [k, v] of Object.entries(mergedStatus)) {
+      if (isStatusIncomplete(v) && !isStatusComplete(nextStatus[k])) {
+        if (nextState.partial !== false || nextInc.includes(k)) {
+          incompleteSet.add(k);
+        }
+      }
+    }
+  } else {
+    incompleteSet = new Set(prevInc);
+  }
+
+  const incompleteProviders = Array.from(incompleteSet);
+  const partial = options?.isSingleAdapterBackup
+    ? Boolean(incompleteProviders.length > 0 || prevState?.partial || nextState?.partial)
+    : Boolean(
+        incompleteProviders.length > 0 ||
+          (nextState && nextState.partial !== undefined ? nextState.partial : prevState?.partial)
+      );
+
+  return {
+    partial,
+    incompleteProviders,
+    providerStatus: Object.keys(mergedStatus).length > 0 ? mergedStatus : undefined,
+  };
+}
+
+const CLIENT_FRANCHISE_STOPWORDS = new Set([
+  'the', 'of', 'no', 'wa', 'wo', 'ga', 'ni', 'de', 'to', 'and', 'or', 'in', 'on', 'at', 'for', 'by', 'with',
+  'a', 'an', 'season', 'seasons', 'part', 'parts', 'cour', 'cours', 'arc', 'hen', 'tv', 'movie', 'film',
+  'ova', 'ona', 'special', 'specials', 'final', 'next', 'generations', 'generation', 'chapter', 'chapters',
+  'episode', 'episodes', 'ep', 'new', 'series', 'edition', 'version', '1st', '2nd', '3rd', '4th', '5th',
+  'ii', 'iii', 'iv', 'vi', 'vii', 'viii', 'ix', 'x',
+]);
+
+const CLIENT_CROSSOVER_SPINOFF_RE =
+  /(?:\b(?:spin[\s-]?off|chibi|junior\s+high|rock\s+lee|konoha\s+gakuen|gakuen|sd\b|collab|collaboration|manner\s+eizou|picture\s+drama|recaps?|pv\b|cm\b|teaser|trailer|commercial|promotional|preview|x\s+mlb)\b|[×x]\s*(?:ninku|toriko|mlb|pubg|shingeki|boruto|animegatari))/i;
+
+function extractClientFranchiseTokens(rawTitle?: string | null): string[] {
+  const clean = String(rawTitle || '')
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ');
+  return clean
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2 && !CLIENT_FRANCHISE_STOPWORDS.has(t) && !/^\d+$/.test(t));
+}
+
+export function isClientCrossoverOrSpinoffNoiseTitle(title?: string | null): boolean {
+  const s = String(title || '').trim();
+  if (!s) return false;
+  return CLIENT_CROSSOVER_SPINOFF_RE.test(s);
+}
+
+export function sharesClientFranchiseAffinity(
+  baseTitles: Array<string | null | undefined>,
+  candidateTitles: Array<string | null | undefined>
+): boolean {
+  const cleanBases = baseTitles.map((t) => String(t || '').trim()).filter((t) => t.length >= 2);
+  const cleanCands = candidateTitles.map((t) => String(t || '').trim()).filter((t) => t.length >= 2);
+  if (cleanBases.length === 0 || cleanCands.length === 0) return true;
+
+  const baseTokens = new Set<string>();
+  const baseNorms: string[] = [];
+  for (const bt of cleanBases) {
+    for (const tok of extractClientFranchiseTokens(bt)) baseTokens.add(tok);
+    const n = bt.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (n.length >= 3) baseNorms.push(n);
+  }
+
+  for (const ct of cleanCands) {
+    const cNorm = ct.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (cNorm.length >= 4 && baseNorms.some((bn) => bn.includes(cNorm) || cNorm.includes(bn))) {
+      return true;
+    }
+    const candTokens = extractClientFranchiseTokens(ct);
+    if (candTokens.some((tok) => baseTokens.has(tok))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isClientSeparateMainlineSeries(
+  baseTitles: Array<string | null | undefined>,
+  candidateTitles: Array<string | null | undefined>,
+  opts?: { baseEpisodes?: number; candEpisodes?: number }
+): boolean {
+  const joinNorm = (arr: Array<string | null | undefined>) =>
+    arr.map((t) => String(t || '').toLowerCase().trim()).filter(Boolean).join(' | ');
+  const baseJoined = joinNorm(baseTitles);
+  const candJoined = joinNorm(candidateTitles);
+  if (!baseJoined || !candJoined) return false;
+
+  if (candidateTitles.some((t) => isClientCrossoverOrSpinoffNoiseTitle(t))) {
+    return true;
+  }
+
+  const hasBorutoBase = /\bboruto\b|next\s+generations/i.test(baseJoined);
+  const hasBorutoCand = /\bboruto\b|next\s+generations/i.test(candJoined);
+  if (hasBorutoBase !== hasBorutoCand) return true;
+
+  const hasShippudenBase = /\bshipp?u+den\b/i.test(baseJoined);
+  const hasShippudenCand = /\bshipp?u+den\b/i.test(candJoined);
+  if (hasShippudenBase !== hasShippudenCand) return true;
+
+  const candHasSeasonOrPart =
+    /\b(?:season\s*\d+|part\s*\d+|cour\s*\d+|\d+(?:st|nd|rd|th)\s+season|final\s+season)\b/i.test(candJoined);
+  if (
+    !candHasSeasonOrPart &&
+    opts?.baseEpisodes &&
+    opts.baseEpisodes >= 100 &&
+    opts?.candEpisodes &&
+    opts.candEpisodes >= 100
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Derive a reliable canonical season number (>= 1) on the client from explicit route/anime hints,
  * anime titles, and the Watch Order / seasons relation list so backend queries never default a sequel to Season 1.
  */
@@ -99,12 +324,19 @@ export function deriveClientSeasonNumber(input: {
   const list = Array.isArray(input.seasons) ? input.seasons : [];
   if (list.length > 0) {
     const curIdStr = input.currentId ? String(input.currentId).trim() : '';
+    const baseTitles = (input.titles || []).filter((t): t is string => typeof t === 'string' && Boolean(t.trim()));
     const tvSeriesOnly = list.filter((s: any) => {
       if (!s || typeof s !== 'object') return false;
+      if (s.isSeparateSeries || s.isInternalSeasonHub) return false;
       const fmt = String(s.format || s.type || '').toUpperCase();
       if (fmt === 'MOVIE' || fmt === 'SPECIAL' || fmt === 'MUSIC' || fmt === 'OVA') return false;
       const rel = String(s.relationType || s.relation || '').toUpperCase();
-      if (rel === 'SIDE_STORY' || rel === 'SPIN_OFF' || rel === 'ALTERNATIVE' || rel === 'SUMMARY') return false;
+      if (rel === 'SIDE_STORY' || rel === 'SPIN_OFF' || rel === 'ALTERNATIVE' || rel === 'SUMMARY' || rel === 'CHARACTER' || rel === 'ADAPTATION' || rel === 'OTHER') return false;
+      const sTitles = [s.title, s.englishTitle, s.romajiTitle].filter(Boolean);
+      if (baseTitles.length > 0 && sTitles.length > 0) {
+        if (!sharesClientFranchiseAffinity(baseTitles, sTitles)) return false;
+        if (isClientSeparateMainlineSeries(baseTitles, sTitles, { candEpisodes: Number(s.episodes) || undefined })) return false;
+      }
       return true;
     });
 
@@ -148,6 +380,11 @@ export interface ValidSeasonOption {
   year?: number;
   seasonNumber: number;
   label: string;
+  episodeStart?: number;
+  episodeEnd?: number;
+  isInternalSeasonHub?: boolean;
+  provider?: string;
+  providerSlug?: string;
 }
 
 const EXCLUDED_SEASON_FORMATS = new Set([
@@ -170,6 +407,7 @@ const EXCLUDED_SEASON_RELATIONS = new Set([
   'COMPILATION',
   'CONTAINS',
   'OTHER',
+  'SOURCE',
 ]);
 
 function toPositiveIdNum(val: unknown): number | undefined {
@@ -190,9 +428,10 @@ function isPlaceholderSeasonTitle(title: unknown): boolean {
 }
 
 /**
- * Builds an ordered, deduplicated list of valid TV/series seasons for the compact
- * in-page Season Selector inside Watch's Episodes panel. Excludes Movies, OVAs,
- * Specials, and non-mainline Spin-Off/Side-Story relations.
+ * Builds an ordered, deduplicated list of verified TV/series seasons for the compact
+ * Season Selector in Watch and Detail pages. Excludes Movies, OVAs, Specials,
+ * cross-series sequels (Naruto <-> Shippuden <-> Boruto), and non-mainline relations,
+ * while supporting single-season TV shows and multi-season provider hubs (e.g. One Piece S1/S20).
  */
 export function buildValidSeasonList(
   currentAnime: any,
@@ -202,6 +441,59 @@ export function buildValidSeasonList(
   const curFmt = String(currentAnime?.format || currentAnime?.type || '').trim().toUpperCase();
   if (EXCLUDED_SEASON_FORMATS.has(curFmt)) {
     return [];
+  }
+
+  const baseTitles = [
+    currentAnime?.title,
+    currentAnime?.englishTitle,
+    currentAnime?.romajiTitle,
+    currentAnime?.japaneseTitle,
+    ...(Array.isArray(currentAnime?.alternateTitles) ? currentAnime.alternateTitles : []),
+  ].filter((t): t is string => typeof t === 'string' && !isPlaceholderSeasonTitle(t));
+  const baseEpCount = toPositiveIdNum(
+    currentAnime?.episodes?.eps ?? currentAnime?.episodes?.sub ?? currentAnime?.episodes ?? currentAnime?.totalEpisodes
+  );
+
+  // 1. Prefer verified internal season hub entries (e.g., WAW/ReNime Naruto S1-S5, Shippuden S1-S16, One Piece S1 & S20, AoT S1-S4)
+  const rawHubEntries = Array.isArray(seasons)
+    ? seasons.filter((s: any) => s && typeof s === 'object' && s.isInternalSeasonHub === true && Number(s.seasonNumber) >= 1)
+    : [];
+  if (rawHubEntries.length > 0) {
+    const bySeasonNum = new Map<number, ValidSeasonOption>();
+    for (const hs of rawHubEntries) {
+      const sNum = Math.trunc(Number(hs.seasonNumber));
+      if (!Number.isFinite(sNum) || sNum < 1 || sNum > 50 || bySeasonNum.has(sNum)) continue;
+      const alId = toPositiveIdNum(hs.anilistId ?? hs.al_id ?? currentAnime?.anilistId ?? currentAnime?.al_id);
+      const malId = toPositiveIdNum(hs.malId ?? hs.mal_id ?? currentAnime?.malId ?? currentAnime?.mal_id);
+      const targetId = String(hs.id || alId || currentAnime?.id || routeId || '').trim();
+      if (!targetId) continue;
+      const epCount = toPositiveIdNum(hs.episodes ?? hs.totalEpisodes);
+      const yrRaw = Number(hs.season_year ?? hs.year ?? currentAnime?.season_year ?? currentAnime?.year);
+      const year = Number.isFinite(yrRaw) && yrRaw >= 1960 && yrRaw <= 2100 ? Math.trunc(yrRaw) : undefined;
+      bySeasonNum.set(sNum, {
+        targetId,
+        anilistId: alId,
+        malId,
+        title: String(hs.title || (sNum === 1 ? currentAnime?.title || `Season 1` : `${currentAnime?.title || 'Anime'} — Season ${sNum}`)).trim(),
+        format: String(hs.format || 'TV').toUpperCase(),
+        type: String(hs.type || 'TV'),
+        episodes: epCount,
+        poster: (typeof hs.poster === 'string' && hs.poster) ? hs.poster : (typeof currentAnime?.poster === 'string' ? currentAnime.poster : undefined),
+        banner: (typeof hs.banner === 'string' && hs.banner) ? hs.banner : (typeof currentAnime?.banner === 'string' ? currentAnime.banner : undefined),
+        year,
+        seasonNumber: sNum,
+        label: `Season ${sNum}`,
+        episodeStart: toPositiveIdNum(hs.episodeStart),
+        episodeEnd: toPositiveIdNum(hs.episodeEnd),
+        isInternalSeasonHub: true,
+        provider: typeof hs.provider === 'string' ? hs.provider : undefined,
+        providerSlug: typeof hs.providerSlug === 'string' ? hs.providerSlug : undefined,
+      });
+    }
+    const sortedHub = Array.from(bySeasonNum.values()).sort((a, b) => a.seasonNumber - b.seasonNumber);
+    if (sortedHub.length > 0) {
+      return sortedHub;
+    }
   }
 
   interface InternalSeasonCandidate extends ValidSeasonOption {
@@ -216,6 +508,7 @@ export function buildValidSeasonList(
 
   const registerEntry = (raw: any, isCurrentBase: boolean) => {
     if (!raw || typeof raw !== 'object') return;
+    if (!isCurrentBase && raw.isSeparateSeries) return;
     const fmt = String(raw.format || raw.type || '').trim().toUpperCase();
     if (fmt && EXCLUDED_SEASON_FORMATS.has(fmt)) return;
     const rel = String(raw.relationType || raw.relation || '').trim().toUpperCase();
@@ -223,14 +516,23 @@ export function buildValidSeasonList(
 
     const title = String(raw.title || raw.englishTitle || raw.romajiTitle || '').trim();
     if (isPlaceholderSeasonTitle(title)) return;
-    if (
-      !isCurrentBase &&
-      /\b(?:recaps?|pv|promotional|commercial|cm|trailer|teaser|preview|x\s+mlb|picture\s+drama|manner\s+eizou)\b/i.test(title)
-    ) {
+    if (!isCurrentBase && isClientCrossoverOrSpinoffNoiseTitle(title)) {
       return;
     }
     const status = String(raw.status || '').trim().toUpperCase();
     if (!isCurrentBase && status === 'NOT_YET_RELEASED') return;
+
+    const candTitles = [title, raw.englishTitle, raw.romajiTitle, raw.nativeTitle].filter(
+      (t): t is string => typeof t === 'string' && !isPlaceholderSeasonTitle(t)
+    );
+    const epsRaw = Number(raw.episodes?.eps ?? raw.episodes?.sub ?? raw.episodes ?? raw.totalEpisodes);
+    const episodes = Number.isFinite(epsRaw) && epsRaw > 0 ? Math.trunc(epsRaw) : undefined;
+    if (!isCurrentBase && baseTitles.length > 0) {
+      const isDirectSeqOrPreq = rel === 'SEQUEL' || rel === 'PREQUEL' || rel === 'PARENT';
+      const hasArcOrSeasonSubtitle = /\b(?:arc|season|part|cour|hen|tv|final)\b/i.test(title);
+      if (!sharesClientFranchiseAffinity(baseTitles, candTitles) && !(isDirectSeqOrPreq && hasArcOrSeasonSubtitle)) return;
+      if (isClientSeparateMainlineSeries(baseTitles, candTitles, { baseEpisodes: baseEpCount, candEpisodes: episodes })) return;
+    }
 
     const alId = toPositiveIdNum(raw.anilistId ?? raw.al_id ?? (/^\d+$/.test(String(raw.id || '')) && raw.source !== 'anivault-mal' ? raw.id : undefined));
     const malId = toPositiveIdNum(raw.malId ?? raw.mal_id);
@@ -244,8 +546,6 @@ export function buildValidSeasonList(
 
     const yearRaw = Number(raw.season_year ?? raw.year ?? raw.releaseYear ?? raw.released);
     const year = Number.isFinite(yearRaw) && yearRaw >= 1960 && yearRaw <= 2100 ? Math.trunc(yearRaw) : undefined;
-    const epsRaw = Number(raw.episodes?.eps ?? raw.episodes?.sub ?? raw.episodes ?? raw.totalEpisodes);
-    const episodes = Number.isFinite(epsRaw) && epsRaw > 0 ? Math.trunc(epsRaw) : undefined;
     if (!isCurrentBase && (fmt === 'ONA' || fmt === 'TV_SHORT') && episodes !== undefined && episodes <= 3) {
       return;
     }
@@ -291,7 +591,7 @@ export function buildValidSeasonList(
   }
 
   const list = Array.from(normalizedMap.values());
-  if (list.length < 2) {
+  if (list.length === 0) {
     return [];
   }
 

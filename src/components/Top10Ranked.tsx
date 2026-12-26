@@ -136,7 +136,7 @@ export const Top10Ranked = React.memo(function Top10Ranked({ animes }: { animes:
           return (
             <div 
               key={`top10-${anime.id || 'rank'}-${index}`} 
-              className="flex items-end shrink-0 relative w-[120px] xs:w-[130px] sm:w-[148px] md:w-[160px] group select-none"
+              className="flex items-end shrink-0 relative w-[134px] xs:w-[146px] sm:w-[164px] md:w-[178px] group select-none"
             >
               {/* Stylized Rank Number */}
               <div 

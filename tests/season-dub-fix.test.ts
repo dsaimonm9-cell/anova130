@@ -4,11 +4,16 @@ import { describe, it } from 'node:test';
 import {
   deriveCanonicalSeasonNumber,
   extractSeasonFromTitle,
+  isCrossoverOrSpinoffNoiseTitle,
+  isSeparateMainlineAnimeSeries,
+  sharesAnimeFranchiseAffinity,
 } from '../server/core/canonicalIdentity';
 import {
+  extractRenimeBucketsFromInfoEpisodesList,
   getRenimeEpisodeSources,
   matchEpisodeAcrossSeasonBuckets,
   normalizeRenimeLanguage,
+  parseDeclaredRenimeSeasonInfo,
 } from '../server/renimeClient';
 import { aniVaultGetCategorizedServers } from '../server/anivaultClient';
 import {
@@ -20,8 +25,10 @@ import {
   deriveClientSeasonNumber,
   selectServerForAudioAndCategory,
   multiAudioServerSupportsLang,
+  getProviderAwareServerDedupeKey,
+  mergeProviderCompletionState,
 } from '../src/lib/seasonDubHelper';
-import { apiCache } from '../src/lib/api';
+import { apiCache, normalizeAndCleanEpisodes } from '../src/lib/api';
 
 function jsonResponse(body: any, status: number = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -556,15 +563,16 @@ describe('AnOvA Permanent Season-wise & Episode-wise Dub/Server Fix Suite', () =
       ['101922', '129874', '142329', '145139']
     );
 
-    // Single-season show or movie returns empty list (no season selector shown)
-    assert.deepEqual(
-      buildValidSeasonList(
-        { id: '151807', anilistId: 151807, title: 'Solo Show', format: 'TV', season_year: 2024 },
-        [{ id: '151808', anilistId: 151808, title: 'Solo Movie', format: 'MOVIE', season_year: 2025, relationType: 'SEQUEL' }],
-        '151807'
-      ),
-      []
+    // Single verified TV show returns 1 verified Season 1 selector; Movies return empty list
+    const singleSeason = buildValidSeasonList(
+      { id: '151807', anilistId: 151807, title: 'Solo Show', format: 'TV', season_year: 2024, episodes: 12 },
+      [{ id: '151808', anilistId: 151808, title: 'Solo Movie', format: 'MOVIE', season_year: 2025, relationType: 'SEQUEL' }],
+      '151807'
     );
+    assert.equal(singleSeason.length, 1);
+    assert.equal(singleSeason[0].label, 'Season 1');
+    assert.equal(singleSeason[0].targetId, '151807');
+
     assert.deepEqual(
       buildValidSeasonList({ id: '999', title: 'Test Movie', format: 'MOVIE' }, [], '999'),
       []
@@ -678,5 +686,200 @@ describe('AnOvA Permanent Season-wise & Episode-wise Dub/Server Fix Suite', () =
     assert.equal(res.chosen, null);
     assert.equal(res.pool.length, 0);
     assert.equal(res.shouldFallbackToSub, true);
+  });
+
+  it('13. Provider-aware deduplication keeps distinct providers with same URL & audio language while removing same-provider duplicates', () => {
+    const anivexaHindi = {
+      id: 'anivexa-animesalt-dub-hindi-5',
+      name: 'Abyss (Hindi)',
+      provider: 'anivexa:animesalt:dub:1:hindi:5',
+      lang: 'hindi',
+      playbackType: 'iframe',
+      embedUrl: 'https://player.abyssplayer.com/S8ZofkQ9_',
+    };
+    const renimeHindiA = {
+      id: 'renime-animesalt-embed-hindi-1-0',
+      name: 'AnimeSalt Hindi',
+      provider: 'renime:animesalt:embed:hindi',
+      lang: 'hindi',
+      playbackType: 'iframe',
+      embedUrl: 'https://player.abyssplayer.com/S8ZofkQ9_',
+    };
+    const renimeHindiDup = {
+      id: 'renime-animesalt-embed-hindi-2',
+      name: 'Abyss Hindi (AnimeSalt)',
+      provider: 'renime:animesalt:embed:hindi',
+      lang: 'hindi',
+      playbackType: 'iframe',
+      embedUrl: 'https://player.abyssplayer.com/S8ZofkQ9_',
+    };
+
+    const keyAnivexa = getProviderAwareServerDedupeKey(anivexaHindi);
+    const keyRenimeA = getProviderAwareServerDedupeKey(renimeHindiA);
+    const keyRenimeDup = getProviderAwareServerDedupeKey(renimeHindiDup);
+
+    assert.notEqual(keyAnivexa, keyRenimeA, 'Distinct providers with same URL & lang must NOT collide');
+    assert.equal(keyRenimeA, keyRenimeDup, 'Same-provider exact URL/lang duplicates MUST deduplicate');
+  });
+
+  it('14. Partial provider completion merge never clobbers partial: true during backup or incomplete retry', () => {
+    const primaryPartial = {
+      partial: true,
+      incompleteProviders: ['desidub', 'renime'],
+      providerStatus: {
+        anivault: { status: 'ok', count: 10 },
+        desidub: { status: 'partial', count: 0 },
+        renime: { status: 'timeout', count: 0 },
+      },
+      categories: {
+        sub: [{ id: 's1', name: 'HD-1', provider: 'megaplay', playbackType: 'hls', lang: 'japanese', streamUrl: 'https://a/1.m3u8' }],
+      },
+    };
+    const anivexaBackup = {
+      partial: false,
+      isSingleAdapterBackup: true,
+      adapterId: 'anivexa',
+      categories: {
+        englishDub: [{ id: 'e1', name: 'Anivexa Eng', provider: 'anivexa:reanime', playbackType: 'hls', lang: 'english', streamUrl: 'https://b/1.m3u8' }],
+      },
+    };
+
+    const afterBackup = animeProvider.mergeServerCategoriesAdditively(primaryPartial, anivexaBackup);
+    assert.equal(afterBackup.partial, true);
+    assert.deepEqual(afterBackup.incompleteProviders.sort(), ['desidub', 'renime']);
+
+    const retryStillPartial = mergeProviderCompletionState(afterBackup, {
+      partial: true,
+      incompleteProviders: ['desidub'],
+      providerStatus: {
+        anivault: { status: 'ok', count: 10 },
+        renime: { status: 'ok', count: 5 },
+        desidub: { status: 'partial', count: 0 },
+      },
+    });
+    assert.equal(retryStillPartial.partial, true);
+    assert.deepEqual(retryStillPartial.incompleteProviders, ['desidub']);
+
+    const retryComplete = mergeProviderCompletionState(retryStillPartial, {
+      partial: false,
+      incompleteProviders: [],
+      providerStatus: {
+        anivault: { status: 'ok', count: 10 },
+        renime: { status: 'ok', count: 5 },
+        desidub: { status: 'ok', count: 2 },
+      },
+    });
+    assert.equal(retryComplete.partial, false);
+    assert.deepEqual(retryComplete.incompleteProviders, []);
+  });
+
+  it('15. Isolates Naruto / Naruto Shippuden / Boruto and rejects unrelated crossover/collab junk from season lists', () => {
+    assert.equal(isSeparateMainlineAnimeSeries(['Naruto'], ['Naruto: Shippuden']), true);
+    assert.equal(isSeparateMainlineAnimeSeries(['Naruto: Shippuden'], ['Boruto: Naruto Next Generations']), true);
+    assert.equal(isSeparateMainlineAnimeSeries(['Naruto'], ['Boruto: Naruto Next Generations']), true);
+    assert.equal(isSeparateMainlineAnimeSeries(['Attack on Titan'], ['Attack on Titan Season 2']), false);
+    assert.equal(sharesAnimeFranchiseAffinity(['One Piece'], ['Dragon Ball GT']), false);
+    assert.equal(sharesAnimeFranchiseAffinity(['Attack on Titan'], ['Runway de Waratte']), false);
+    assert.equal(isCrossoverOrSpinoffNoiseTitle('Animegatari × Shingeki no Kyojin Collab Eizou'), true);
+
+    const shippudenSeasons = buildValidSeasonList(
+      { id: '1735', anilistId: 1735, title: 'Naruto: Shippuden', format: 'TV', episodes: 500, season_year: 2007 },
+      [
+        { id: '20', anilistId: 20, title: 'Naruto', format: 'TV', episodes: 220, season_year: 2002, relationType: 'PREQUEL' },
+        { id: '97938', anilistId: 97938, title: 'Boruto: Naruto Next Generations', format: 'TV', episodes: 293, season_year: 2017, relationType: 'SEQUEL' },
+        { id: '12979', anilistId: 12979, title: 'Naruto SD: Rock Lee no Seishun Full-Power Ninden', format: 'TV', episodes: 51, relationType: 'SPIN_OFF' },
+      ],
+      '1735'
+    );
+    assert.equal(shippudenSeasons.length, 1);
+    assert.equal(shippudenSeasons[0].targetId, '1735');
+    assert.equal(shippudenSeasons[0].label, 'Season 1');
+
+    // Canonical season derivation stays 1 for Naruto Shippuden & Boruto even with Naruto/Shippuden prequels
+    const derivedShippudenSeason = deriveCanonicalSeasonNumber({
+      titles: ['Naruto: Shippuden'],
+      relations: [{ title: 'Naruto', format: 'TV', relationType: 'PREQUEL', episodes: 220 }],
+      currentFormat: 'TV',
+    });
+    assert.equal(derivedShippudenSeason, 1);
+  });
+
+  it('16. Preserves real hub seasonNumbers (e.g. One Piece S1 & S20, Naruto S1-S5) cleanly in buildValidSeasonList', () => {
+    const onePieceSeasons = buildValidSeasonList(
+      { id: '21', anilistId: 21, title: 'One Piece', format: 'TV', season_year: 1999 },
+      [
+        { id: '21', anilistId: 21, title: 'One Piece — Season 20', format: 'TV', episodes: 109, seasonNumber: 20, isInternalSeasonHub: true },
+        { id: '21', anilistId: 21, title: 'One Piece', format: 'TV', episodes: 4, seasonNumber: 1, isInternalSeasonHub: true },
+        { id: '813', anilistId: 813, title: 'Dragon Ball Z', format: 'TV', relationType: 'OTHER' },
+      ],
+      '21'
+    );
+    assert.deepEqual(onePieceSeasons.map((s) => s.seasonNumber), [1, 20]);
+    assert.deepEqual(onePieceSeasons.map((s) => s.label), ['Season 1', 'Season 20']);
+    assert.deepEqual(onePieceSeasons.map((s) => s.episodes), [4, 109]);
+  });
+
+  it('17. Cumulative global provider episode matching maps Naruto S2E1->58, Shippuden S11E1->221, One Piece S20E1->892', () => {
+    const narutoBuckets = [
+      makeBucket(1, Array.from({ length: 57 }, (_, i) => ({ id: `naruto-1x${i + 1}`, episode: i + 1 }))),
+      makeBucket(2, Array.from({ length: 43 }, (_, i) => ({ id: `naruto-2x${i + 1}`, episode: 58 + i }))),
+    ];
+    const narutoMatch = matchEpisodeAcrossSeasonBuckets(narutoBuckets, 1, false, { requestedSeason: 2, declaredMaxSeasons: 5 });
+    assert.equal(narutoMatch?.matchedSeason, 2);
+    assert.equal(narutoMatch?.matchedRelativeEp, 1);
+    assert.equal(narutoMatch?.epObj?.episode, 58);
+
+    const onePieceBuckets = [
+      makeBucket(1, Array.from({ length: 4 }, (_, i) => ({ id: `op-1x${i + 1}`, episode: i + 1 }))),
+      makeBucket(20, Array.from({ length: 10 }, (_, i) => ({ id: `op-20x${i + 1}`, episode: 892 + i }))),
+    ];
+    const opMatch = matchEpisodeAcrossSeasonBuckets(onePieceBuckets, 1, false, { requestedSeason: 20, declaredMaxSeasons: 20 });
+    assert.equal(opMatch?.matchedSeason, 20);
+    assert.equal(opMatch?.matchedRelativeEp, 1);
+    assert.equal(opMatch?.epObj?.episode, 892);
+  });
+
+  it('18. parseDeclaredRenimeSeasonInfo & extractRenimeBucketsFromInfoEpisodesList distinguish WAW sparse lists vs AnimeSalt count', () => {
+    const wawOnePiece = parseDeclaredRenimeSeasonInfo({
+      seasonsList: [1, 20],
+      episodesList: [{ season: 1, episode: 1 }, { season: 20, episode: 892 }],
+    });
+    assert.deepEqual(wawOnePiece.explicitSeasons, [1, 20]);
+    assert.equal(wawOnePiece.maxCount, 20);
+
+    const animeSaltCountOnly = parseDeclaredRenimeSeasonInfo({
+      seasons: [5],
+      seasonsList: [5],
+      episodesList: [{ season: 1, episode: 1 }],
+    });
+    assert.deepEqual(animeSaltCountOnly.explicitSeasons, [1]);
+    assert.equal(animeSaltCountOnly.maxCount, 5);
+
+    const buckets = extractRenimeBucketsFromInfoEpisodesList({
+      episodesList: [
+        { id: 'naruto-1x57', season: 1, episode: 57, title: 'S1 Finale' },
+        { id: 'naruto-2x1', season: 2, episode: 58, title: 'S2 Premiere' },
+        { id: 'naruto-2x2', season: 2, episode: 59, title: 'S2 Ep 2' },
+      ],
+    });
+    assert.equal(buckets.length, 2);
+    assert.equal(buckets[0].season, 1);
+    assert.equal(buckets[1].season, 2);
+    assert.equal(buckets[1].minEp, 58);
+  });
+
+  it('19. normalizeAndCleanEpisodes preserves seasonNumber & seasonEpisodeNumber and prevents S1E1 vs S2E1 collisions', () => {
+    const cleaned = normalizeAndCleanEpisodes([
+      { id: 'naruto-1x1', seasonNumber: 1, seasonEpisodeNumber: 1, number: 1, episodeNumber: 1, title: 'Enter: Naruto Uzumaki!' },
+      { id: 'naruto-2x1', seasonNumber: 2, seasonEpisodeNumber: 1, number: 1, episodeNumber: 58, title: 'Hospital Besieged' },
+    ], 'TV');
+    assert.equal(cleaned.length, 2);
+    assert.equal(cleaned[0].seasonNumber, 1);
+    assert.equal(cleaned[0].number, 1);
+    assert.equal(cleaned[0].episodeNumber, 1);
+    assert.equal(cleaned[1].seasonNumber, 2);
+    assert.equal(cleaned[1].number, 1);
+    assert.equal(cleaned[1].seasonEpisodeNumber, 1);
+    assert.equal(cleaned[1].episodeNumber, 58);
   });
 });

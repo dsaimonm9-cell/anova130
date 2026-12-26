@@ -12,6 +12,7 @@ import {
 } from '../lib/animeNavigation';
 import { cleanAnimeTitleForDisplay } from '../lib/animeImportSystem';
 import { formatDisplayLabel, normalizeAnimeFormat } from '../lib/animeMatch';
+import { buildValidSeasonList, deriveClientSeasonNumber, type ValidSeasonOption } from '../lib/seasonDubHelper';
 import { Play, Heart, Layers, Star, ArrowLeft, Calendar, Film, Shield, BookOpen, MessageSquare, Volume2 } from 'lucide-react';
 import { useAppStore } from '../store';
 import { CommentSystem } from '../components/CommentSystem';
@@ -128,6 +129,7 @@ export function Detail() {
 
   const [seasons, setSeasons] = useState<any[]>([]);
   const [seasonsLoading, setSeasonsLoading] = useState(false);
+  const [selectedSeasonOpt, setSelectedSeasonOpt] = useState<ValidSeasonOption | null>(null);
   const [audioTracks, setAudioTracks] = useState<Array<{ label: string; audio: 'sub' | 'dub'; lang?: string }>>([]);
 
   // Track smoothly preloaded image URLs to prevent empty / skeleton or black flashes
@@ -152,6 +154,7 @@ export function Detail() {
 
       const initialAnime = resolveInitialAnime(id);
       setAnime(initialAnime);
+      setSelectedSeasonOpt(null);
       setSeasons([]);
       setAudioTracks([]);
       posterRetryRef.current = 0;
@@ -595,6 +598,77 @@ export function Detail() {
     };
   }, [id, identityHints, zanixIdHint, isZanixRoute, isZanixPreferred]);
 
+  const validSeasonOptions = useMemo(
+    () => buildValidSeasonList(anime, seasons, id),
+    [anime, seasons, id]
+  );
+
+  const detailSeasonNumber = useMemo(
+    () =>
+      deriveClientSeasonNumber({
+        explicitSeason: selectedSeasonOpt?.seasonNumber ?? searchParams.get('season') ?? anime?.seasonNumber,
+        titles: [anime?.title, anime?.englishTitle, anime?.romajiTitle],
+        seasons,
+        currentId: id,
+        currentAnilistId: anime?.anilistId ?? anime?.al_id,
+        currentMalId: anime?.malId ?? anime?.mal_id,
+        currentFormat: anime?.format || anime?.type,
+      }),
+    [selectedSeasonOpt?.seasonNumber, searchParams, anime, seasons, id]
+  );
+
+  // Sync URL ?season= or Season 1 hub default once validSeasonOptions resolves
+  useEffect(() => {
+    if (validSeasonOptions.length === 0) return;
+    const urlSeason = Number(searchParams.get('season'));
+    const targetNum =
+      selectedSeasonOpt?.seasonNumber ||
+      (Number.isFinite(urlSeason) && urlSeason >= 1 ? Math.trunc(urlSeason) : undefined) ||
+      detailSeasonNumber;
+    const matched =
+      (targetNum ? validSeasonOptions.find((s) => s.seasonNumber === targetNum) : undefined) ||
+      validSeasonOptions.find((s) => String(s.targetId) === String(id || '')) ||
+      validSeasonOptions[0];
+    if (
+      matched &&
+      (!selectedSeasonOpt ||
+        (selectedSeasonOpt.seasonNumber !== matched.seasonNumber && Number.isFinite(urlSeason) && urlSeason >= 1))
+    ) {
+      setSelectedSeasonOpt(matched);
+    }
+  }, [validSeasonOptions, searchParams, id]);
+
+  const hasSwitchedSeasonRef = useRef(false);
+
+  // Reload season-specific episodes on Detail page when user selects a different season
+  useEffect(() => {
+    if (!id || !selectedSeasonOpt || isZanixRoute) return;
+    const isHubMultiSeason = validSeasonOptions.some((s) => s.isInternalSeasonHub);
+    if (!hasSwitchedSeasonRef.current && !isHubMultiSeason && String(selectedSeasonOpt.targetId) === String(id) && selectedSeasonOpt.seasonNumber <= 1) {
+      return;
+    }
+    let cancelled = false;
+    api
+      .episodes(selectedSeasonOpt.targetId, {
+        ...(lockedIdentityRef.current || {}),
+        id: selectedSeasonOpt.targetId,
+        anilistId: selectedSeasonOpt.anilistId,
+        malId: selectedSeasonOpt.malId,
+        title: selectedSeasonOpt.title,
+        format: selectedSeasonOpt.format || 'TV',
+        type: selectedSeasonOpt.type || 'TV',
+        seasonNumber: selectedSeasonOpt.seasonNumber,
+      })
+      .then((res) => {
+        if (cancelled || currentAnimeIdRef.current !== id) return;
+        setEpisodes(Array.isArray(res) ? res : []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [id, selectedSeasonOpt?.targetId, selectedSeasonOpt?.seasonNumber, validSeasonOptions.length, isZanixRoute]);
+
   if (!anime) {
     return (
       <div className="relative min-h-[75vh] w-full bg-[#050505] flex items-center justify-center">
@@ -707,7 +781,8 @@ export function Detail() {
                 {(() => {
                   const watchRoute = buildAnimeWatchRoute(anime, {
                     ep: anime.type === 'Trailer' ? 1 : undefined,
-                    id: anime.id || id,
+                    season: selectedSeasonOpt?.seasonNumber || detailSeasonNumber,
+                    id: selectedSeasonOpt?.targetId || anime.id || id,
                     provider: isZanixPreferred ? 'zanix' : undefined,
                     zanixId: anime.zanixId || zanixIdHint || undefined,
                   });
@@ -751,7 +826,7 @@ export function Detail() {
                     }`}
                   >
                     <Layers size={14} />
-                    <span className="truncate">{seasons.length > 0 ? `Seasons (${seasons.length})` : 'Seasons'}</span>
+                    <span className="truncate">{validSeasonOptions.length > 0 ? `Seasons (${validSeasonOptions.length})` : seasons.length > 0 ? `Seasons (${seasons.length})` : 'Seasons'}</span>
                   </button>
                 </div>
               </div>
@@ -831,8 +906,8 @@ export function Detail() {
                   : 'text-gray-400 border-transparent hover:text-white'
               }`}
             >
-              {tab === 'seasons' && seasons.length > 0
-                ? `seasons (${seasons.length})`
+              {tab === 'seasons' && (validSeasonOptions.length > 0 || seasons.length > 0)
+                ? `seasons (${validSeasonOptions.length > 0 ? validSeasonOptions.length : seasons.length})`
                 : tab === 'episodes' && (normalizeAnimeFormat(anime.format || anime.type) === 'MOVIE' || anime.categories?.['movies'] || anime.categories?.['movie'])
                 ? 'watch movie'
                 : tab}
@@ -902,7 +977,7 @@ export function Detail() {
           {/* EPISODES / MOVIE TAB */}
           {activeTab === 'episodes' && (
             <div className="space-y-4">
-              <div className="mb-4">
+                <div className="mb-4 space-y-3">
                 <h3 className="text-base md:text-lg font-black text-white flex items-center gap-2">
                   <Film size={18} className="text-primary" />
                   {String(anime.type || anime.format || '').toUpperCase() === 'MOVIE' || anime.categories?.['movies'] || anime.categories?.['movie']
@@ -939,9 +1014,12 @@ export function Detail() {
               ) : (
                 <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 gap-2.5">
                   {episodes.map((ep: any) => {
+                    const epRelNum = Number(ep.seasonEpisodeNumber ?? ep.number ?? ep.episodeNumber) || 1;
+                    const activeSeasonNum = ep.seasonNumber ?? selectedSeasonOpt?.seasonNumber ?? detailSeasonNumber;
                     const watchRoute = buildAnimeWatchRoute(anime, {
-                      ep: ep.number,
-                      id: anime.id || id,
+                      ep: epRelNum,
+                      season: activeSeasonNum,
+                      id: selectedSeasonOpt?.targetId || anime.id || id,
                       provider: isZanixPreferred ? 'zanix' : undefined,
                       zanixId: anime.zanixId || zanixIdHint || undefined,
                       zanixEpId: ep.zanixEpisodeId || undefined,
@@ -953,12 +1031,12 @@ export function Detail() {
                         key={ep.id}
                         to={targetTo}
                         state={watchRoute.state}
-                        onMouseEnter={() => { if (!isZanixRoute) prefetchAnime(anime.id, ep.number); }}
-                        onTouchStart={() => { if (!isZanixRoute) prefetchAnime(anime.id, ep.number); }}
-                        title={ep.title || `Episode ${ep.number}`}
+                        onMouseEnter={() => { if (!isZanixRoute) prefetchAnime(anime.id, epRelNum); }}
+                        onTouchStart={() => { if (!isZanixRoute) prefetchAnime(anime.id, epRelNum); }}
+                        title={ep.title || `Episode ${epRelNum}`}
                         className="bg-[#0a0d14]/50 border border-white/5 hover:border-primary/50 text-gray-300 hover:text-primary py-2 px-1.5 rounded-xl flex flex-col items-center justify-center gap-0.5 text-xs font-black transition-all hover:scale-105 active:scale-95 shadow-sm"
                       >
-                        <span>EP {ep.number}</span>
+                        <span>EP {epRelNum}</span>
                         {showTrackBadges && (
                           <span className="flex items-center gap-1 text-[8px] font-extrabold uppercase tracking-wider">
                             {ep.hasSub && <span className="text-cyan-300/90">SUB</span>}
@@ -979,43 +1057,56 @@ export function Detail() {
             <div className="space-y-4">
               <h3 className="text-base md:text-lg font-black text-white flex items-center gap-2">
                 <Layers size={18} className="text-primary" />
-                Related Seasons & Entries
+                Verified Seasons ({validSeasonOptions.length})
               </h3>
               {seasonsLoading ? (
                 <div className="relative py-8 flex items-center justify-center">
                   <RealLoaderOverlay variant="inline" size="md" testId="detail-seasons-loader" />
                 </div>
-              ) : seasons.length === 0 ? (
+              ) : validSeasonOptions.length === 0 ? (
                 <div className="py-12 text-center text-gray-500 bg-white/[0.01] rounded-xl border border-white/5 border-dashed">
-                  <p className="text-xs">No additional seasons or sequels found for this title.</p>
+                  <p className="text-xs">No verified TV seasons available for this title.</p>
                 </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
-                  {seasons.map((s: any) => {
-                    const seasonRoute = buildAnimeDetailRoute(s);
+                  {validSeasonOptions.map((sOpt) => {
+                    const seasonWatchRoute = buildAnimeWatchRoute(
+                      {
+                        ...anime,
+                        id: sOpt.targetId,
+                        anilistId: sOpt.anilistId || anime.anilistId,
+                        malId: sOpt.malId || anime.malId,
+                        title: sOpt.title || anime.title,
+                        poster: sOpt.poster || anime.poster,
+                        banner: sOpt.banner || anime.banner,
+                      },
+                      { ep: 1, season: sOpt.seasonNumber, id: sOpt.targetId }
+                    );
                     return (
                     <Link
-                      key={s.id}
-                      to={seasonRoute.to}
-                      state={seasonRoute.state}
+                      key={`detail-season-card-${sOpt.targetId}-${sOpt.seasonNumber}`}
+                      to={seasonWatchRoute.to}
+                      state={seasonWatchRoute.state}
                       className="group bg-[#0a0d14]/60 border border-white/10 hover:border-primary/50 rounded-xl overflow-hidden transition-all hover:scale-[1.02] flex flex-col"
                     >
                       <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c1322] relative">
                         <img
-                          src={sanitizePosterUrl(s.poster, s.title, s.id)}
-                          alt={s.title}
+                          src={sanitizePosterUrl(sOpt.poster || anime.poster, sOpt.title, sOpt.targetId)}
+                          alt={sOpt.title}
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         />
-                        {s.relationType && (
-                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/80 text-[10px] font-black uppercase text-primary border border-primary/30">
-                            {s.relationType}
-                          </span>
-                        )}
+                        <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/80 text-[10px] font-black uppercase text-primary border border-primary/30">
+                          {sOpt.label}
+                        </span>
                       </div>
                       <div className="p-2.5 space-y-1">
-                        <p className="text-xs font-bold text-white line-clamp-2 group-hover:text-primary transition-colors">{s.title}</p>
-                        <p className="text-[10px] text-gray-400">{s.type || s.format || 'TV'}{s.season_year ? ` • ${s.season_year}` : ''}</p>
+                        <p className="text-xs font-bold text-white line-clamp-2 group-hover:text-primary transition-colors">{sOpt.title}</p>
+                        <p className="text-[10px] text-gray-400">
+                          {sOpt.format || 'TV'}
+                          {sOpt.episodes ? ` • ${sOpt.episodes} Eps` : ''}
+                          {sOpt.year ? ` • ${sOpt.year}` : ''}
+                        </p>
                       </div>
                     </Link>
                     );
@@ -1034,10 +1125,20 @@ export function Detail() {
 
         </div>
 
-        {/* Lower Sections: Watch Order, Recommended Anime, and Credits & Metadata */}
+        {/* Lower Sections: Seasons (separate), Watch Order, Recommended Anime, and Credits & Metadata */}
         <AnimeLowerSections
           anime={anime}
           seasons={seasons}
+          seasonOptions={validSeasonOptions}
+          activeSeasonNumber={selectedSeasonOpt?.seasonNumber ?? detailSeasonNumber ?? 1}
+          onSelectSeason={(sOpt) => {
+            hasSwitchedSeasonRef.current = true;
+            if (sOpt.seasonNumber !== (selectedSeasonOpt?.seasonNumber ?? detailSeasonNumber)) {
+              setEpisodes([]);
+            }
+            setSelectedSeasonOpt(sOpt);
+            setActiveTab('episodes');
+          }}
           episodesCount={episodes.length || anime.episodes}
           mode="detail"
         />

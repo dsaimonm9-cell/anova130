@@ -7,7 +7,6 @@ import {
   Film,
   Play,
   Square,
-  Tv,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -23,19 +22,6 @@ type FilterTab = 'All' | UpcomingReleaseType;
 
 const FILTER_TABS: FilterTab[] = ['All', 'Anime Series', 'New Season', 'Movie'];
 
-function isIOSInNestedIframe(): boolean {
-  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  const isIOS = /iPad|iPhone|iPod/i.test(ua) || (ua.includes('Mac') && navigator.maxTouchPoints > 1);
-  let nested = false;
-  try {
-    nested = window.self !== window.top;
-  } catch {
-    nested = true;
-  }
-  return isIOS && nested;
-}
-
 function sendYouTubeCommand(iframe: HTMLIFrameElement | null, func: string) {
   if (!iframe || !iframe.contentWindow) return;
   try {
@@ -44,6 +30,29 @@ function sendYouTubeCommand(iframe: HTMLIFrameElement | null, func: string) {
       '*'
     );
   } catch {}
+}
+
+function buildCleanYouTubeBackgroundSrc(trailerId: string): string {
+  const params = new URLSearchParams({
+    enablejsapi: '1',
+    disablekb: '1',
+    controls: '0',
+    rel: '0',
+    iv_load_policy: '3',
+    cc_load_policy: '0',
+    playsinline: '1',
+    showinfo: '0',
+    modestbranding: '1',
+    fs: '0',
+    mute: '1',
+    autoplay: '1',
+    loop: '1',
+    playlist: trailerId,
+  });
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    params.set('origin', window.location.origin);
+  }
+  return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(trailerId)}?${params.toString()}`;
 }
 
 function LiveDhakaCountdown({
@@ -92,8 +101,8 @@ interface UpcomingCardProps {
   item: UpcomingReleaseItem;
   index: number;
   isPlaying: boolean;
+  isVideoVisible: boolean;
   isMuted: boolean;
-  manualTapMode: boolean;
   embedError: boolean;
   onPlay: (item: UpcomingReleaseItem) => void;
   onStop: () => void;
@@ -106,8 +115,8 @@ const UpcomingReleaseCard = React.memo(function UpcomingReleaseCard({
   item,
   index,
   isPlaying,
+  isVideoVisible,
   isMuted,
-  manualTapMode,
   embedError,
   onPlay,
   onStop,
@@ -136,9 +145,10 @@ const UpcomingReleaseCard = React.memo(function UpcomingReleaseCard({
     }
   };
 
-  const embedSrc = manualTapMode
-    ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.trailerId)}?autoplay=0&playsinline=1&rel=0&controls=1&fs=1&enablejsapi=1`
-    : `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.trailerId)}?autoplay=1&mute=1&playsinline=1&rel=0&controls=1&fs=1&enablejsapi=1`;
+  const embedSrc = useMemo(
+    () => buildCleanYouTubeBackgroundSrc(item.trailerId),
+    [item.trailerId]
+  );
 
   return (
     <article
@@ -147,7 +157,7 @@ const UpcomingReleaseCard = React.memo(function UpcomingReleaseCard({
     >
       {/* 16:9 Landscape Trailer / Key Visual Stage */}
       <div className="relative aspect-video w-full bg-[#060a14] overflow-hidden">
-        {/* Keep visual poster underneath at z-0 so there is never a black flash while iframe initializes */}
+        {/* Keep visual poster underneath at z-0 so there is never a black flash or YouTube pre-play screen */}
         {currentBgSrc ? (
           <img
             src={currentBgSrc}
@@ -183,33 +193,38 @@ const UpcomingReleaseCard = React.memo(function UpcomingReleaseCard({
 
         {isPlaying && !embedError ? (
           <>
+            {/* Oversized 16:9 centered crop + pointer-events-none (youtube-background pattern) hides all YT watermarks, logos & chrome */}
             <iframe
               ref={iframeRef}
-              key={`upcoming-trailer-${item.id}-${manualTapMode ? 'manual' : 'auto'}`}
+              key={`upcoming-trailer-${item.id}`}
               src={embedSrc}
               title={`${item.title} — Official Trailer`}
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-              allowFullScreen
+              allow="autoplay; encrypted-media; picture-in-picture"
               referrerPolicy="strict-origin-when-cross-origin"
               onLoad={(e) => onIframeLoad(item, e.currentTarget)}
-              className="absolute inset-0 w-full h-full z-10 border-0 bg-transparent"
+              className={`z-10 border-0 bg-transparent absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[calc(100%+224px)] h-[calc(100%+126px)] pointer-events-none transition-opacity duration-300 ${
+                isVideoVisible ? 'opacity-100' : 'opacity-0'
+              }`}
             />
+            {!isVideoVisible && (
+              <div className="absolute inset-0 z-[12] flex items-center justify-center pointer-events-none bg-black/20">
+                <span className="w-8 h-8 rounded-full border-2 border-[#00d2ff]/35 border-t-[#00d2ff] animate-spin" />
+              </div>
+            )}
             <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
-              {!manualTapMode && (
-                <button
-                  type="button"
-                  onClick={() => onToggleMute(item)}
-                  aria-label={isMuted ? `Unmute trailer for ${item.title}` : `Mute trailer for ${item.title}`}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-black/80 hover:bg-black text-white text-xs font-medium border border-white/15 backdrop-blur-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  {isMuted ? (
-                    <VolumeX size={12} className="text-[#00d2ff]" />
-                  ) : (
-                    <Volume2 size={12} className="text-[#00d2ff]" />
-                  )}
-                  <span>{isMuted ? 'Sound' : 'Mute'}</span>
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => onToggleMute(item)}
+                aria-label={isMuted ? `Unmute trailer for ${item.title}` : `Mute trailer for ${item.title}`}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-black/80 hover:bg-black text-white text-xs font-medium border border-white/15 backdrop-blur-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {isMuted ? (
+                  <VolumeX size={12} className="text-[#00d2ff]" />
+                ) : (
+                  <Volume2 size={12} className="text-[#00d2ff]" />
+                )}
+                <span>{isMuted ? 'Sound' : 'Mute'}</span>
+              </button>
               <button
                 type="button"
                 onClick={onStop}
@@ -217,7 +232,7 @@ const UpcomingReleaseCard = React.memo(function UpcomingReleaseCard({
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/80 hover:bg-black text-white text-xs font-medium border border-white/15 backdrop-blur-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Square size={11} className="fill-current" />
-                <span>Poster</span>
+                <span>Stop</span>
               </button>
             </div>
           </>
@@ -312,38 +327,6 @@ const UpcomingReleaseCard = React.memo(function UpcomingReleaseCard({
             />
           )}
         </div>
-
-        {/* Action & Official YouTube Attribution */}
-        <div className="flex items-center justify-between gap-2 pt-1 text-xs">
-          <button
-            type="button"
-            onClick={() => (isPlaying ? onStop() : onPlay(item))}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              isPlaying
-                ? 'bg-white/10 text-white hover:bg-white/15'
-                : 'bg-[#00d2ff]/12 text-[#00d2ff] hover:bg-[#00d2ff]/20'
-            }`}
-          >
-            {isPlaying ? <Square size={12} className="fill-current" /> : <Play size={12} className="fill-current" />}
-            <span>{isPlaying ? 'Stop Trailer' : 'Play Trailer'}</span>
-          </button>
-
-          <a
-            href={item.trailerUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={
-              item.trailerChannel
-                ? `Official YouTube channel: ${item.trailerChannel}`
-                : 'Watch official trailer on YouTube'
-            }
-            className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200 transition-colors min-w-0 truncate"
-          >
-            <Tv size={12} className="shrink-0" />
-            <span className="truncate">{item.trailerChannel || 'Official Trailer'}</span>
-            <ExternalLink size={11} className="shrink-0" />
-          </a>
-        </div>
       </div>
     </article>
   );
@@ -356,12 +339,14 @@ export const UpcomingReleasesSection = React.memo(function UpcomingReleasesSecti
   const [activeFilter, setActiveFilter] = useState<FilterTab>('All');
   const [activeTrailerId, setActiveTrailerId] = useState<string | null>(null);
   const [mutedMap, setMutedMap] = useState<Record<string, boolean>>({});
-  const [manualTapMap, setManualTapMap] = useState<Record<string, boolean>>({});
+  const [videoVisibleMap, setVideoVisibleMap] = useState<Record<string, boolean>>({});
   const [embedErrors, setEmbedErrors] = useState<Record<string, boolean>>({});
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const iframeRefs = useRef<Record<string, HTMLIFrameElement | null>>({});
   const activeStateRef = useRef<Record<string, number>>({});
+  const receivedYtHandshakeRef = useRef<Record<string, boolean>>({});
   const autoplayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revealTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -382,12 +367,21 @@ export const UpcomingReleasesSection = React.memo(function UpcomingReleasesSecti
       clearTimeout(autoplayTimerRef.current);
       autoplayTimerRef.current = null;
     }
+    if (revealTimeoutRef.current) {
+      clearTimeout(revealTimeoutRef.current);
+      revealTimeoutRef.current = null;
+    }
   }, []);
 
   useEffect(() => clearAutoplayTimer, [clearAutoplayTimer]);
 
-  // Listen directly to YouTube official embed postMessage events (infoDelivery, onStateChange, onError)
+  // Listen directly to YouTube official embed postMessage events (initialDelivery, infoDelivery, onStateChange, onError)
   useEffect(() => {
+    const markCardPlaying = (cardId: string) => {
+      clearAutoplayTimer();
+      setVideoVisibleMap((prev) => (prev[cardId] ? prev : { ...prev, [cardId]: true }));
+    };
+
     const handleMessage = (ev: MessageEvent) => {
       if (!ev.origin.includes('youtube')) return;
       let data: any = ev.data;
@@ -405,42 +399,50 @@ export const UpcomingReleasesSection = React.memo(function UpcomingReleasesSecti
         : activeTrailerId;
       if (!cardId) return;
 
-      if (data.event === 'infoDelivery' && data.info && typeof data.info === 'object') {
+      receivedYtHandshakeRef.current[cardId] = true;
+
+      if (
+        (data.event === 'infoDelivery' || data.event === 'initialDelivery') &&
+        data.info &&
+        typeof data.info === 'object'
+      ) {
         if (typeof data.info.playerState === 'number') {
           activeStateRef.current[cardId] = data.info.playerState;
-          if (data.info.playerState === 1 || data.info.playerState === 3) {
-            clearAutoplayTimer();
+          if (data.info.playerState === 1) {
+            markCardPlaying(cardId);
           }
+        }
+        if (typeof data.info.currentTime === 'number' && data.info.currentTime > 0.05) {
+          markCardPlaying(cardId);
         }
         if (typeof data.info.muted === 'boolean') {
           setMutedMap((prev) => ({ ...prev, [cardId]: data.info.muted }));
         }
+      } else if (data.event === 'onReady') {
+        const iframe = iframeRefs.current[cardId];
+        sendYouTubeCommand(iframe, 'mute');
+        sendYouTubeCommand(iframe, 'playVideo');
       } else if (data.event === 'onStateChange' && typeof data.info === 'number') {
         activeStateRef.current[cardId] = data.info;
-        if (data.info === 1 || data.info === 3) {
-          clearAutoplayTimer();
+        if (data.info === 1) {
+          markCardPlaying(cardId);
         }
       } else if (data.event === 'onError') {
         clearAutoplayTimer();
-        const errCode = Number(data.info);
-        // Error 150 in autoplay=1 often means browser/3rd-party autoplay preflight check;
-        // degrade cleanly to autoplay=0 native thumbnail + click-to-play before giving up.
-        if (errCode === 150 && !manualTapMap[cardId]) {
-          setManualTapMap((prev) => ({ ...prev, [cardId]: true }));
-        } else {
-          setEmbedErrors((prev) => ({ ...prev, [cardId]: true }));
-        }
+        setVideoVisibleMap((prev) => ({ ...prev, [cardId]: false }));
+        setEmbedErrors((prev) => ({ ...prev, [cardId]: true }));
       }
     };
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [activeTrailerId, manualTapMap, clearAutoplayTimer]);
+  }, [activeTrailerId, clearAutoplayTimer]);
 
   const stopPreviousTrailer = useCallback(
     (prevId: string | null) => {
       clearAutoplayTimer();
       if (!prevId) return;
+      setVideoVisibleMap((prev) => (prev[prevId] ? { ...prev, [prevId]: false } : prev));
       sendYouTubeCommand(iframeRefs.current[prevId], 'pauseVideo');
     },
     [clearAutoplayTimer]
@@ -448,12 +450,10 @@ export const UpcomingReleasesSection = React.memo(function UpcomingReleasesSecti
 
   const handlePlayTrailer = useCallback(
     (item: UpcomingReleaseItem) => {
-      const preferManual = isIOSInNestedIframe();
       activeStateRef.current[item.id] = -1;
-      setMutedMap((prev) => ({ ...prev, [item.id]: !preferManual }));
-      if (preferManual) {
-        setManualTapMap((prev) => ({ ...prev, [item.id]: true }));
-      }
+      receivedYtHandshakeRef.current[item.id] = false;
+      setMutedMap((prev) => ({ ...prev, [item.id]: true }));
+      setVideoVisibleMap((prev) => ({ ...prev, [item.id]: false }));
       setActiveTrailerId((prevId) => {
         if (prevId && prevId !== item.id) {
           stopPreviousTrailer(prevId);
@@ -473,26 +473,37 @@ export const UpcomingReleasesSection = React.memo(function UpcomingReleasesSecti
 
   const handleIframeLoad = useCallback(
     (item: UpcomingReleaseItem, el: HTMLIFrameElement) => {
-      try {
-        el.contentWindow?.postMessage(
-          JSON.stringify({ event: 'listening', id: item.id }),
-          '*'
-        );
-      } catch {}
+      const sendHandshake = () => {
+        try {
+          el.contentWindow?.postMessage(
+            JSON.stringify({ event: 'listening', id: item.id, channel: 'widget' }),
+            '*'
+          );
+        } catch {}
+      };
+      sendHandshake();
 
-      if (!manualTapMap[item.id]) {
-        clearAutoplayTimer();
-        // If autoplay=1 stalls in UNSTARTED (-1) after 1.8s (e.g. strict mobile/nested iframe),
-        // flip to YouTube's crisp unstarted thumbnail + native Play button so user never sees black screen.
-        autoplayTimerRef.current = setTimeout(() => {
-          const st = activeStateRef.current[item.id];
-          if (st !== 1 && st !== 3) {
-            setManualTapMap((prev) => ({ ...prev, [item.id]: true }));
-          }
-        }, 1800);
-      }
+      clearAutoplayTimer();
+      autoplayTimerRef.current = setTimeout(() => {
+        if (activeStateRef.current[item.id] !== 1) {
+          sendHandshake();
+          sendYouTubeCommand(el, 'mute');
+          sendYouTubeCommand(el, 'playVideo');
+        }
+      }, 450);
+
+      // Reveal clean cropped stream after brief warm-up if sandbox suppresses postMessage status
+      revealTimeoutRef.current = setTimeout(() => {
+        const st = activeStateRef.current[item.id];
+        if (st === 1 || !receivedYtHandshakeRef.current[item.id]) {
+          setVideoVisibleMap((prev) => (prev[item.id] ? prev : { ...prev, [item.id]: true }));
+        } else if (st !== 1) {
+          sendYouTubeCommand(el, 'mute');
+          sendYouTubeCommand(el, 'playVideo');
+        }
+      }, 1500);
     },
-    [manualTapMap, clearAutoplayTimer]
+    [clearAutoplayTimer]
   );
 
   const handleToggleMute = useCallback((item: UpcomingReleaseItem) => {
@@ -616,8 +627,8 @@ export const UpcomingReleasesSection = React.memo(function UpcomingReleasesSecti
             item={item}
             index={idx}
             isPlaying={activeTrailerId === item.id}
+            isVideoVisible={Boolean(videoVisibleMap[item.id])}
             isMuted={mutedMap[item.id] ?? true}
-            manualTapMode={Boolean(manualTapMap[item.id])}
             embedError={Boolean(embedErrors[item.id])}
             onPlay={handlePlayTrailer}
             onStop={handleStopTrailer}

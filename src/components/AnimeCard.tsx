@@ -3,7 +3,6 @@ import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { Play, Sparkles, Star } from 'lucide-react';
 import { Anime } from '../types';
-import { RealLoaderOverlay } from './RealLoaderOverlay';
 import { cn } from '../lib/utils';
 import { prefetchAnime, sanitizePosterUrl } from '../lib/api';
 import { cleanAnimeTitleForDisplay } from '../lib/animeImportSystem';
@@ -193,7 +192,7 @@ export const AnimeCard = React.memo(function AnimeCard({ anime, className, prior
     return () => {
       cancelled = true;
     };
-  }, [anime.poster, anime.title, anime.id, anime.japaneseTitle, numericAnilistId, numericMalId]);
+  }, [anime.poster, rankedCandidates[0], anime.title, (anime as any).englishTitle, anime.id, anime.japaneseTitle, numericAnilistId, numericMalId]);
 
   const handleTouchStart = (e: React.TouchEvent) => {
     if (e.touches && e.touches[0]) {
@@ -308,19 +307,15 @@ export const AnimeCard = React.memo(function AnimeCard({ anime, className, prior
   })();
 
   const displayTitle = (() => {
-    const clean = cleanAnimeTitleForDisplay(anime.title);
-    if (/^\d+$/.test(clean) || /^custom-\d+$/i.test(anime.title)) {
-      return `Title #${String(anime.id || anime.title).replace(/^custom-/i, '')}`;
+    const rawPreferred = String((anime as any).englishTitle || (anime as any).titleEnglish || anime.title || '').trim();
+    const clean = cleanAnimeTitleForDisplay(rawPreferred);
+    if (/^\d+$/.test(clean) || /^custom-\d+$/i.test(rawPreferred)) {
+      return `Title #${String(anime.id || rawPreferred).replace(/^custom-/i, '')}`;
     }
     return clean;
   })();
 
-  const nativeTitle = (() => {
-    const cand = String(anime.japaneseTitle || anime.nativeTitle || (anime as any).title_japanese || '').trim();
-    if (!cand) return '';
-    if (cand.toLowerCase() === displayTitle.toLowerCase()) return '';
-    return cand;
-  })();
+  const nativeTitle = '';
 
   const numericRating = Number(anime.rating);
   const imdbScore = Number.isFinite(numericRating) && numericRating > 0
@@ -401,9 +396,7 @@ export const AnimeCard = React.memo(function AnimeCard({ anime, className, prior
         ) : (
           <>
             {(!imgLoaded || !posterUrl) && (
-              <div className="absolute inset-0 bg-[#0b1326] animate-pulse">
-                <RealLoaderOverlay variant="card" size="sm" testId="card-poster-loader" />
-              </div>
+              <div className="absolute inset-0 bg-gradient-to-br from-[#0e172e] via-[#091022] to-[#070b16] animate-pulse" />
             )}
             {posterUrl && (
               <img
@@ -419,7 +412,7 @@ export const AnimeCard = React.memo(function AnimeCard({ anime, className, prior
                 onLoad={() => setImgLoaded(true)}
                 onError={handleImageError}
                 className={cn(
-                  "w-full h-full object-cover object-center transition-all duration-500 group-hover:scale-105",
+                  "w-full h-full object-cover object-center transition-opacity duration-200 group-hover:scale-105",
                   imgLoaded ? "opacity-100" : "opacity-0"
                 )}
               />

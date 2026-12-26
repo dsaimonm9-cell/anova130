@@ -6,14 +6,15 @@ import { Top10Ranked } from '../components/Top10Ranked';
 import { NetworkSection } from '../components/NetworkSection';
 import { UpcomingReleasesSection } from '../components/UpcomingReleasesSection';
 import { RealLoaderOverlay, LOADER_BG_IMAGE } from '../components/RealLoaderOverlay';
-import { api, brokenAnimesSet, sanitizePosterUrl, hasCategory, matchGenre, parseAnimeGenres, mapAnime, isInvalidPoster } from '../lib/api';
+import { api, brokenAnimesSet, getInstantLocalSuggestions, sanitizePosterUrl, hasCategory, matchGenre, parseAnimeGenres, mapAnime, isInvalidPoster } from '../lib/api';
 import { useAppStore } from '../store';
 import { Play, RotateCcw, ChevronLeft, ChevronRight, ArrowRight, Search as SearchIcon, X, Sparkles, Loader2 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import scenicHeaderBg from '../assets/images/anime_scenic_header_1796811116832.jpg';
 import { buildAnimeDetailRoute, buildAnimeWatchRoute } from '../lib/animeNavigation';
 import { readHomeSnapshot, writeHomeSnapshot, saveHomeScrollY } from '../lib/homeCache';
-import { getZanixHome, mapZanixSummaryToAnime, searchZanixAnime } from '../lib/zanixApi';
+import { getZanixHome, mapZanixSummaryToAnime } from '../lib/zanixApi';
+import { SearchResultDropdown } from '../components/SearchResultDropdown';
 
 const ALPHABET_LIST = ['#', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'];
 
@@ -205,10 +206,15 @@ const HomeSectionRow = React.memo(function HomeSectionRow({
         </Link>
       </div>
 
-      {/* Real Pikachu Loader while row data is genuinely loading */}
-      {loading ? (
-        <div className="relative h-44 sm:h-52 flex items-center justify-center">
-          <RealLoaderOverlay variant="inline" size="md" testId={`section-loader-${id}`} />
+      {/* Sleek shimmer skeleton cards while row is waiting for initial items */}
+      {loading && items.length === 0 ? (
+        <div className="flex gap-3 sm:gap-3.5 overflow-hidden pb-2">
+          {[0, 1, 2, 3, 4, 5].map((idx) => (
+            <div
+              key={idx}
+              className="w-[132px] xs:w-[144px] sm:w-[162px] md:w-[178px] shrink-0 aspect-[10/14.5] rounded-2xl bg-[#0d1630]/80 border border-blue-500/15 animate-pulse"
+            />
+          ))}
         </div>
       ) : (
         <div className="relative">
@@ -241,7 +247,7 @@ const HomeSectionRow = React.memo(function HomeSectionRow({
             {items.map((anime, index) => (
               <div
                 key={`${id}-${anime.id || 'card'}-${index}`}
-                className="w-[118px] xs:w-[128px] sm:w-[145px] md:w-[160px] shrink-0"
+                className="w-[132px] xs:w-[144px] sm:w-[162px] md:w-[178px] shrink-0"
               >
                 <AnimeCard anime={anime} priority={index < priorityCount} />
               </div>
@@ -277,6 +283,8 @@ export function Home() {
   
   // All loaded anime catalogue for instant A-Z lookup
   const [allCatalogAnime, setAllCatalogAnime] = useState<Anime[]>(() => initialSnapshot?.allCatalogAnime || []);
+  const allCatalogRef = useRef<Anime[]>(allCatalogAnime);
+  allCatalogRef.current = allCatalogAnime;
   const hasVisibleDataRef = useRef<boolean>(hasSnapshotData);
   hasVisibleDataRef.current = top10Anime.length > 0 || dynamicSectionsList.length > 0;
 
@@ -325,38 +333,26 @@ export function Home() {
 
     const seq = ++heroSearchSeqRef.current;
     const ctrl = new AbortController();
+    const instantHits = getInstantLocalSuggestions(q, allCatalogRef.current);
+    if (instantHits.length > 0) {
+      setHeroSuggestions(instantHits);
+    }
     setHeroSearching(true);
 
     const timer = setTimeout(() => {
-      Promise.all([
-        api.suggestions(q, ctrl.signal).catch(() => []),
-        searchZanixAnime(q, 1, ctrl.signal).catch(() => null),
-      ])
-        .then(([items, zanixRes]) => {
+      api.suggestions(q, ctrl.signal)
+        .then((items) => {
           if (ctrl.signal.aborted || seq !== heroSearchSeqRef.current) return;
-          const baseItems = Array.isArray(items) ? [...items] : [];
-          const zanixItems =
-            zanixRes?.success && Array.isArray(zanixRes.results)
-              ? zanixRes.results.slice(0, 6).map(mapZanixSummaryToAnime)
-              : [];
-          const seenKeys = new Set(
-            baseItems.map((it: any) => normalizeMatchTitle(it?.title)).filter(Boolean)
-          );
-          for (const z of zanixItems) {
-            const key = normalizeMatchTitle(z.title);
-            if (key && seenKeys.has(key)) continue;
-            if (key) seenKeys.add(key);
-            baseItems.push(z);
-          }
-          setHeroSuggestions(baseItems.slice(0, 10));
+          const nextItems = Array.isArray(items) ? items : [];
+          setHeroSuggestions(nextItems.length > 0 ? nextItems.slice(0, 10) : instantHits);
           setHeroSearching(false);
         })
         .catch(() => {
           if (ctrl.signal.aborted || seq !== heroSearchSeqRef.current) return;
-          setHeroSuggestions([]);
+          setHeroSuggestions(instantHits);
           setHeroSearching(false);
         });
-    }, 150);
+    }, 90);
 
     return () => {
       clearTimeout(timer);
@@ -423,23 +419,17 @@ export function Home() {
     try {
       const force = Boolean(options?.force);
 
-      // 1. Kick off all 14 live feeds in parallel (identical endpoints/timeouts, settled progressively)
-      const homePromise = api.home(force).catch(() => null);
-      const cataloguePromise = fetchJsonWithTimeout('/api/anivault/catalogue', 9500);
-      const animesaltPromise = fetchJsonWithTimeout('/api/renime/home?provider=animesalt', 9000);
-      const watchAnimeWorldPromise = fetchJsonWithTimeout('/api/renime/home?provider=watchanimeworld', 9000);
-      const renimeLangIndexPromise = fetchJsonWithTimeout('/api/renime/language-index', 8500);
-      const actionPromise = fetchJsonWithTimeout('/api/emnex/category/action', 9000);
-      const fantasyPromise = fetchJsonWithTimeout('/api/emnex/category/fantasy', 9000);
-      const romancePromise = fetchJsonWithTimeout('/api/emnex/category/romance', 9000);
-      const scifiPromise = fetchJsonWithTimeout('/api/emnex/category/sci-fi', 9000);
-      const zanixPromise = getZanixHome().catch(() => null);
-      const ovaPromise = api.getByFormat('OVA', 14).catch(() => []);
-      const onaPromise = api.getByFormat('ONA', 14).catch(() => []);
-      const specialPromise = api.getByFormat('SPECIAL', 14).catch(() => []);
-      const shortPromise = api.getByFormat('TV_SHORT', 14).catch(() => []);
+      // 1. Fetch single compact pre-warmed Home bundle FIRST so mobile/browser sockets never bottleneck
+      //    behind 14 parallel API calls, giving an instant first paint on cold first visits.
+      const fastHomeJson = await fetchJsonWithTimeout('/api/home/fast', 4800);
+      if (seq !== loadSeqRef.current) return;
 
-      // Filter to ensure no broken, placeholder, or invalid-poster items are rendered
+      const fastData = fastHomeJson?.data || null;
+      const filterFastValid = (arr: any[]) =>
+        (Array.isArray(arr) ? arr : [])
+          .map(mapAnime)
+          .filter((a: Anime) => isValidHomeItem(a) && !isCartoonItem(a) && !isInvalidPoster(a.poster));
+
       const isValidHomeItem = (a: any) => {
         if (!a || !a.id || isBrokenAnime(a)) return false;
         if (String(a.title || '').startsWith('Image ') || a.title === 'Unknown Title') return false;
@@ -451,136 +441,117 @@ export function Home() {
           .filter((a) => isValidHomeItem(a) && !isCartoonItem(a) && !isInvalidPoster(a.poster))
           .slice(0, 14);
 
-      let finalizedAllFeeds = false;
-      let wave1Applied = false;
+      if (fastData && seq === loadSeqRef.current) {
+        const fSeasonal = filterFastValid(fastData.seasonal);
+        const fTrending = filterFastValid(fastData.trending);
+        const fPopular = filterFastValid(fastData.mostPopular);
+        const fNewAdded = filterFastValid(fastData.newAdded);
+        const fLatest = filterFastValid(fastData.latestEpisode);
+        const fMovies = filterFastValid(fastData.movies);
+        const fAction = filterFastValid(fastData.action).filter((a: Anime) => !isStrictMovie(a));
 
-      // Fast Wave 0: Render real Top 10 + Zanix + New Arrivals + Action immediately when fast feeds (~100ms) settle,
-      // instead of blocking 5s+ behind Firebase RTDB inside api.home() on a cold first visit.
-      Promise.all([cataloguePromise, zanixPromise, actionPromise]).then(
-        ([catEarly, zanixEarly, actionEarly]) => {
-          if (finalizedAllFeeds || wave1Applied || seq !== loadSeqRef.current) return;
-          const catSeasonal = (Array.isArray(catEarly?.data?.seasonal) ? catEarly.data.seasonal : [])
-            .map(mapAnime)
-            .filter((a: Anime) => isValidHomeItem(a) && !isCartoonItem(a) && !isInvalidPoster(a.poster));
-          const zanixEarlyList: Anime[] = [];
-          const rawZEarly = zanixEarly?.success
-            ? [
-                ...(Array.isArray(zanixEarly.top10) ? zanixEarly.top10 : []),
-                ...(Array.isArray(zanixEarly.spotlight) ? zanixEarly.spotlight : []),
-                ...(Array.isArray(zanixEarly.newAdded) ? zanixEarly.newAdded : []),
-              ]
-            : [];
-          const seenZEarly = new Set<string>();
-          for (const zRaw of rawZEarly) {
-            const mapped = mapZanixSummaryToAnime(zRaw);
-            if (!mapped || !mapped.id || !mapped.title || isBrokenAnime(mapped) || isCartoonItem(mapped) || isInvalidPoster(mapped.poster)) {
-              continue;
-            }
-            const zk = getAnimeCanonicalKey(mapped);
-            if (seenZEarly.has(mapped.id) || (zk && seenZEarly.has(zk))) continue;
-            seenZEarly.add(mapped.id);
-            if (zk) seenZEarly.add(zk);
-            zanixEarlyList.push({
-              ...mapped,
-              provider: 'zanix',
-              zanixId: mapped.zanixId || zRaw.id,
-              zanixSlug: mapped.zanixSlug || zRaw.slug,
-            });
-            if (zanixEarlyList.length >= 16) break;
+        const zanixFastList: Anime[] = [];
+        const seenZFast = new Set<string>();
+        for (const zRaw of Array.isArray(fastData.zanixTop) ? fastData.zanixTop : []) {
+          const mapped = mapZanixSummaryToAnime(zRaw);
+          if (!mapped || !mapped.id || !mapped.title || isBrokenAnime(mapped) || isCartoonItem(mapped) || isInvalidPoster(mapped.poster)) {
+            continue;
           }
-
-          const earlyTop10 = deduplicateAnimes(
-            [...catSeasonal.filter((a: Anime) => !isStrictMovie(a)), ...zanixEarlyList.filter((a: Anime) => !isStrictMovie(a))],
-            true
-          ).slice(0, 10);
-
-          if (earlyTop10.length === 0 && zanixEarlyList.length === 0) return;
-          wave1Applied = true;
-
-          const top10Ids = new Set(earlyTop10.map((a) => getAnimeCanonicalKey(a)));
-          const earlySeasonal = deduplicateAnimes(catSeasonal.filter((a: Anime) => !isStrictMovie(a)), true)
-            .filter((a) => !top10Ids.has(getAnimeCanonicalKey(a)))
-            .slice(0, 14);
-          const earlyAction = deduplicateAnimes(
-            (Array.isArray(actionEarly?.data) ? actionEarly.data : []).map(mapAnime).filter(isValidHomeItem),
-            true
-          )
-            .filter((a) => !isCartoonItem(a) && !isStrictMovie(a) && !isInvalidPoster(a.poster))
-            .slice(0, 14);
-
-          const earlyDynamic: DynamicSectionData[] = [];
-          if (earlySeasonal.length >= 3) {
-            earlyDynamic.push({
-              id: 'new-arrivals',
-              title: '🆕 New Anime Arrivals & Seasonal',
-              link: '/search?sort=latest',
-              items: earlySeasonal,
-              displayOrder: 10,
-            });
-          }
-          if (earlyAction.length >= 3) {
-            earlyDynamic.push({
-              id: 'action-shounen',
-              title: '⚡ Trending Action & Shounen Hits',
-              link: '/search?genre=Action',
-              items: earlyAction,
-              displayOrder: 12,
-            });
-          }
-
-          if (earlyTop10.length > 0) setTop10Anime(earlyTop10);
-          if (zanixEarlyList.length > 0) setZanixDiscoveryAnime(zanixEarlyList);
-          if (earlyDynamic.length > 0) setDynamicSectionsList(earlyDynamic);
-          setLoading(false);
+          const zk = getAnimeCanonicalKey(mapped);
+          if (seenZFast.has(mapped.id) || (zk && seenZFast.has(zk))) continue;
+          seenZFast.add(mapped.id);
+          if (zk) seenZFast.add(zk);
+          zanixFastList.push({
+            ...mapped,
+            provider: 'zanix',
+            zanixId: mapped.zanixId || zRaw.id,
+            zanixSlug: mapped.zanixSlug || zRaw.slug,
+          });
+          if (zanixFastList.length >= 16) break;
         }
-      );
 
-      // Wave 1 immediate display if api.home resolves first (e.g. cache hit / fast Firebase)
-      homePromise.then((earlyHome) => {
-        if (finalizedAllFeeds || wave1Applied || !earlyHome || seq !== loadSeqRef.current) return;
-        const rhd = earlyHome?.data || {};
-        const hc = earlyHome?.catalogue || {};
-        const t = (rhd.trending || []).map(mapAnime).filter(isValidHomeItem);
-        const p = (rhd.mostPopular || []).map(mapAnime).filter(isValidHomeItem);
-        const rec = (rhd.newAdded || []).map(mapAnime).filter(isValidHomeItem);
-        const upd = (rhd.latestEpisode || []).map(mapAnime).filter(isValidHomeItem);
-        const mov = (rhd.movies || []).map(mapAnime).filter(isValidHomeItem);
-        const comp = (rhd.completedAnimes || []).map(mapAnime).filter(isValidHomeItem);
-
-        const w1T = deduplicateAnimes(t, true).filter((a) => !isCartoonItem(a) && !isStrictMovie(a) && !isInvalidPoster(a.poster));
-        const w1P = deduplicateAnimes(p, true).filter((a) => !isCartoonItem(a) && !isStrictMovie(a) && !isInvalidPoster(a.poster));
-        const w1Top = deduplicateAnimes([...w1T, ...w1P], true).slice(0, 10);
-        const w1TopKeys = new Set(w1Top.map((a) => getAnimeCanonicalKey(a)));
-        const w1Seas = deduplicateAnimes(
-          [...(Array.isArray(hc.seasonal) ? hc.seasonal.map(mapAnime).filter(isValidHomeItem) : []), ...rec, ...upd],
+        const fastTop10 = deduplicateAnimes(
+          [
+            ...fTrending.filter((a: Anime) => !isStrictMovie(a)),
+            ...fPopular.filter((a: Anime) => !isStrictMovie(a)),
+            ...fSeasonal.filter((a: Anime) => !isStrictMovie(a)),
+            ...zanixFastList.filter((a: Anime) => !isStrictMovie(a)),
+          ],
           true
-        )
-          .filter((a) => !isCartoonItem(a) && !isStrictMovie(a) && !isInvalidPoster(a.poster) && !w1TopKeys.has(getAnimeCanonicalKey(a)))
+        ).slice(0, 10);
+
+        const fastTopKeys = new Set(fastTop10.map((a) => getAnimeCanonicalKey(a)));
+        const fastNewArrivals = deduplicateAnimes([...fSeasonal, ...fNewAdded, ...fLatest], true)
+          .filter((a) => !isStrictMovie(a) && !fastTopKeys.has(getAnimeCanonicalKey(a)))
           .slice(0, 14);
-        const w1Films = deduplicateAnimes([...mov, ...comp.filter(isStrictMovie)], true)
-          .filter((a) => !isCartoonItem(a) && !isInvalidPoster(a.poster))
+        const fastActionRow = deduplicateAnimes(fAction, true)
+          .filter((a) => !fastTopKeys.has(getAnimeCanonicalKey(a)))
+          .slice(0, 14);
+        const fastMoviesRow = deduplicateAnimes(fMovies, true)
+          .filter((a) => !fastTopKeys.has(getAnimeCanonicalKey(a)))
           .slice(0, 12);
 
-        if (w1Top.length > 0 || w1Seas.length > 0) {
-          wave1Applied = true;
-          if (w1Top.length > 0) setTop10Anime(w1Top);
-          if (w1Films.length > 0) setMustWatchFilmsAnime(w1Films);
-          if (w1Seas.length >= 3) {
-            setDynamicSectionsList([
-              {
-                id: 'new-arrivals',
-                title: '🆕 New Anime Arrivals & Seasonal',
-                link: '/search?sort=latest',
-                items: w1Seas,
-                displayOrder: 10,
-              },
-            ]);
-          }
-          setLoading(false);
+        const fastDynamic: DynamicSectionData[] = [];
+        if (fastNewArrivals.length >= 3) {
+          fastDynamic.push({
+            id: 'new-arrivals',
+            title: '🆕 New Anime Arrivals & Seasonal',
+            link: '/search?sort=latest',
+            items: fastNewArrivals,
+            displayOrder: 10,
+          });
         }
-      });
+        if (fastActionRow.length >= 3) {
+          fastDynamic.push({
+            id: 'action-shounen',
+            title: '⚡ Trending Action & Shounen Hits',
+            link: '/search?genre=Action',
+            items: fastActionRow,
+            displayOrder: 12,
+          });
+        }
 
-      // Progressive Wave 2: Format rows as soon as those 4 finish (if full enrichment hasn't completed yet)
+        const fastCatalog = Array.from(
+          new Map(
+            [...fastTop10, ...zanixFastList, ...fastNewArrivals, ...fastActionRow, ...fastMoviesRow]
+              .map((a) => [String(a.id).toLowerCase(), a])
+          ).values()
+        );
+
+        if (fastTop10.length > 0 || fastDynamic.length > 0) {
+          React.startTransition(() => {
+            if (fastTop10.length > 0) setTop10Anime(fastTop10);
+            if (zanixFastList.length > 0) setZanixDiscoveryAnime(zanixFastList);
+            if (fastMoviesRow.length > 0) setMustWatchFilmsAnime(fastMoviesRow);
+            if (fastDynamic.length > 0) setDynamicSectionsList(fastDynamic);
+            if (fastCatalog.length > 0) setAllCatalogAnime(fastCatalog);
+            setLoading(false);
+          });
+        }
+      }
+
+      // 2. Now hydrate remaining sections, full dub badges, and A-Z catalog silently in background
+      const homePromise = api.home(force).catch(() => null);
+      const animesaltPromise = fetchJsonWithTimeout('/api/renime/home?provider=animesalt', 9000);
+      const watchAnimeWorldPromise = fetchJsonWithTimeout('/api/renime/home?provider=watchanimeworld', 9000);
+      const renimeLangIndexPromise = fetchJsonWithTimeout('/api/renime/language-index', 8500);
+      const actionPromise = fastData?.action?.length
+        ? Promise.resolve({ data: fastData.action })
+        : fetchJsonWithTimeout('/api/emnex/category/action', 9000);
+      const fantasyPromise = fetchJsonWithTimeout('/api/emnex/category/fantasy', 9000);
+      const romancePromise = fetchJsonWithTimeout('/api/emnex/category/romance', 9000);
+      const scifiPromise = fetchJsonWithTimeout('/api/emnex/category/sci-fi', 9000);
+      const zanixPromise = fastData?.zanixTop?.length
+        ? Promise.resolve({ success: true, top10: fastData.zanixTop, spotlight: [], newAdded: [] })
+        : getZanixHome().catch(() => null);
+      const ovaPromise = api.getByFormat('OVA', 14).catch(() => []);
+      const onaPromise = api.getByFormat('ONA', 14).catch(() => []);
+      const specialPromise = api.getByFormat('SPECIAL', 14).catch(() => []);
+      const shortPromise = api.getByFormat('TV_SHORT', 14).catch(() => []);
+
+      let finalizedAllFeeds = false;
+
+      // Progressive Wave 2: Format rows as soon as those 4 finish
       Promise.all([ovaPromise, onaPromise, specialPromise, shortPromise]).then(
         ([ovaRaw, onaRaw, specialRaw, shortRaw]) => {
           if (finalizedAllFeeds || seq !== loadSeqRef.current) return;
@@ -597,10 +568,9 @@ export function Home() {
         }
       );
 
-      // Await all 14 live feeds and perform full cross-source enrichment & dub tagging
+      // Await secondary live feeds and perform full cross-source enrichment & dub tagging
       const [
         homeData,
-        catalogueJson,
         animesaltJson,
         watchAnimeWorldJson,
         renimeLangIndexJson,
@@ -615,7 +585,6 @@ export function Home() {
         shortItems,
       ] = await Promise.all([
         homePromise,
-        cataloguePromise,
         animesaltPromise,
         watchAnimeWorldPromise,
         renimeLangIndexPromise,
@@ -635,6 +604,7 @@ export function Home() {
 
       const rawHomeData = homeData?.data || {};
       const homeCat = homeData?.catalogue || {};
+      const catalogueJson = homeCat?.seasonal || homeCat?.bulk ? { data: homeCat } : null;
 
       const tsHomeTrending = (rawHomeData.trending || []).map(mapAnime).filter(isValidHomeItem);
       const tsHomePopular = (rawHomeData.mostPopular || []).map(mapAnime).filter(isValidHomeItem);
@@ -648,13 +618,13 @@ export function Home() {
       const avSeasonal = (
         Array.isArray(catalogueJson?.data?.seasonal) && catalogueJson.data.seasonal.length > 0
           ? catalogueJson.data.seasonal
-          : (Array.isArray(homeCat.seasonal) ? homeCat.seasonal : [])
+          : (Array.isArray(fastData?.seasonal) ? fastData.seasonal : [])
       ).map(mapAnime).filter(isValidHomeItem);
 
       const avBulk = (
         Array.isArray(catalogueJson?.data?.bulk) && catalogueJson.data.bulk.length > 0
           ? catalogueJson.data.bulk
-          : (Array.isArray(homeCat.bulk) ? homeCat.bulk : [])
+          : []
       ).map(mapAnime).filter(isValidHomeItem);
 
       const catAction = (Array.isArray(actionJson?.data) ? actionJson.data : []).map(mapAnime).filter(isValidHomeItem);
@@ -1495,96 +1465,18 @@ export function Home() {
 
           {/* Instant Live Search Suggestions Dropdown */}
           {heroSuggestionsOpen && heroSearchQuery.trim().length >= 2 && (
-            <div className="absolute top-full left-0 right-0 mt-2.5 bg-[#091124]/95 backdrop-blur-2xl border border-blue-400/30 rounded-2xl shadow-[0_18px_48px_rgba(0,0,0,0.75)] overflow-hidden z-50">
-              <div className="px-4 py-2 border-b border-blue-500/15 flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Results</span>
-                {heroSearching && <Loader2 size={12} className="text-[#00d2ff] animate-spin" />}
-              </div>
-
-              {heroSearching && heroSuggestions.length === 0 ? (
-                <div className="py-7 flex flex-col items-center justify-center gap-2 text-xs text-zinc-400">
-                  <Loader2 size={18} className="text-[#00d2ff] animate-spin" />
-                  <span>Searching...</span>
-                </div>
-              ) : heroSuggestions.length > 0 ? (
-                <div className="max-h-72 overflow-y-auto divide-y divide-blue-500/10">
-                  {heroSuggestions.map((item: any, idx: number) => {
-                    const rawType = String(item.format || item.type || 'TV').toUpperCase();
-                    const badgeType =
-                      rawType === 'SERIES'
-                        ? 'TV'
-                        : rawType === 'TV_SHORT'
-                        ? 'SHORT'
-                        : ['TV', 'MOVIE', 'OVA', 'ONA', 'SPECIAL', 'MUSIC'].includes(rawType)
-                        ? rawType
-                        : 'TV';
-                    const hasSub = item.subAvailable === true || item.sub === true || Number(item.subCount) > 0 || Number(item.episodes?.sub) > 0;
-                    const hasDub = Boolean(item.dubAvailable === true || item.dub === true || Number(item.dub_count) > 0 || Number(item.dubCount) > 0 || Number(item.episodes?.dub) > 0);
-                    const trackLabel = hasSub && hasDub ? 'SUB / DUB' : hasDub ? 'DUB' : hasSub ? 'SUB' : '';
-                    const posterSrc = item.poster || (Array.isArray(item.posterCandidates) ? item.posterCandidates[0] : '') || item.image || '';
-                    return (
-                      <button
-                        key={`${item.id}-${idx}`}
-                        type="button"
-                        onClick={() => {
-                          setHeroSuggestionsOpen(false);
-                          const detailRoute = buildAnimeDetailRoute(item);
-                          navigate(detailRoute.to, { state: detailRoute.state });
-                        }}
-                        className="w-full text-left px-4 py-2.5 hover:bg-[#132046] transition-colors flex items-center gap-3 cursor-pointer"
-                      >
-                        <div className="w-8 h-11 rounded-md shrink-0 bg-gradient-to-br from-[#121f45] to-[#081024] border border-blue-500/25 overflow-hidden relative flex items-center justify-center">
-                          <span className="text-[8.5px] font-black uppercase tracking-wider text-blue-300/80">
-                            {badgeType}
-                          </span>
-                          {posterSrc && (
-                            <img
-                              src={posterSrc}
-                              alt={item.title}
-                              referrerPolicy="no-referrer"
-                              decoding="async"
-                              onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
-                              className="absolute inset-0 w-full h-full object-cover"
-                              loading="lazy"
-                            />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 mb-0.5 flex-wrap">
-                            <span className="text-[9px] bg-[#00d2ff]/15 text-[#00d2ff] font-extrabold px-1.5 py-0.5 rounded uppercase shrink-0">
-                              {badgeType}
-                            </span>
-                            {item.year && (
-                              <span className="text-[10px] text-zinc-400 font-semibold">{item.year}</span>
-                            )}
-                            {trackLabel && (
-                              <span className="text-[9px] bg-white/10 text-zinc-300 font-bold px-1.5 py-0.5 rounded uppercase">
-                                {trackLabel}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-sm font-semibold text-white truncate">{item.title}</p>
-                        </div>
-                        <ChevronRight size={14} className="text-zinc-500 shrink-0" />
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="py-6 text-center text-sm font-semibold text-zinc-400">
-                  No results found
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={() => handleHeroSearchSubmit()}
-                className="w-full py-2.5 px-4 bg-[#0f1a38] hover:bg-[#16254e] border-t border-blue-500/20 text-xs font-black uppercase tracking-wider text-[#00d2ff] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <span>More results</span>
-                <ChevronRight size={14} />
-              </button>
-            </div>
+            <SearchResultDropdown
+              items={heroSuggestions}
+              loading={heroSearching}
+              theme="blue"
+              className="absolute top-full left-0 right-0 mt-2.5 z-50"
+              onSelect={(item) => {
+                setHeroSuggestionsOpen(false);
+                const detailRoute = buildAnimeDetailRoute(item);
+                navigate(detailRoute.to, { state: detailRoute.state });
+              }}
+              onMoreResults={() => handleHeroSearchSubmit()}
+            />
           )}
         </form>
       </div>
@@ -1593,11 +1485,25 @@ export function Home() {
 
   if (loading && top10Anime.length === 0 && dynamicSectionsList.length === 0) {
     return (
-      <div className="relative min-h-[82vh] pb-24">
+      <div className="relative min-h-screen pb-20">
         {homeBackgroundLayer}
         {scenicTopSearchHeader}
-        <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-14 min-h-[38vh] flex items-center justify-center">
-          <RealLoaderOverlay variant="inline" size="lg" testId="home-page-loader" />
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6 mt-1 relative z-10">
+          <UpcomingReleasesSection />
+          <NetworkSection />
+          {[0, 1].map((rowIdx) => (
+            <div key={rowIdx} className="py-4 border-b border-blue-500/15">
+              <div className="h-5 w-48 rounded-lg bg-[#0d1630]/80 animate-pulse mb-3" />
+              <div className="flex gap-3 sm:gap-3.5 overflow-hidden pb-2">
+                {[0, 1, 2, 3, 4, 5].map((cardIdx) => (
+                  <div
+                    key={cardIdx}
+                    className="w-[132px] xs:w-[144px] sm:w-[162px] md:w-[178px] shrink-0 aspect-[10/14.5] rounded-2xl bg-[#0d1630]/80 border border-blue-500/15 animate-pulse"
+                  />
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
       </div>
     );
@@ -1919,7 +1825,7 @@ export function Home() {
                   )}
                 </div>
               ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3.5 sm:gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5 sm:gap-4">
                   {filteredLetterAnime.slice(0, 30).map((anime, index) => (
                     <div key={`az-${anime.id || 'anime'}-${index}`} className="w-full">
                       <AnimeCard anime={anime} />

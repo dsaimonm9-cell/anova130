@@ -279,17 +279,15 @@ export function buildSearchIndex(animeList: SearchableAnime[]) {
 
   cachedFuseInstance = new Fuse(cachedIndexedItems, {
     keys: [
-      { name: 'titleCleanSpaced', weight: 0.4 },
-      { name: 'allAliases', weight: 0.35 },
-      { name: 'genresClean', weight: 0.15 },
-      { name: 'anime.description', weight: 0.1 }
+      { name: 'titleCleanSpaced', weight: 0.65 },
+      { name: 'allAliases', weight: 0.35 }
     ],
-    threshold: 0.45, // Sensitivity for fuzzy match
-    distance: 100,
-    minMatchCharLength: 2,
+    threshold: 0.26, // Tight sensitivity: prevents unrelated matches like "Violet Evergarden" for "demon"
+    distance: 60,
+    minMatchCharLength: 3,
     includeScore: true,
     ignoreLocation: true,
-    useExtendedSearch: true
+    useExtendedSearch: false
   });
 
   return { indexedItems: cachedIndexedItems, fuse: cachedFuseInstance };
@@ -333,14 +331,93 @@ export function isMovieItem(item: SearchableAnime): boolean {
   return false;
 }
 
+function hasValidPosterForRanking(item: any): boolean {
+  const p = String(item?.poster || (Array.isArray(item?.posterCandidates) ? item.posterCandidates[0] : '') || '').trim();
+  return Boolean(p && !p.startsWith('data:image/svg') && !p.includes('/default.'));
+}
+
+function escapeRegexForFuzzy(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Ultra-fast synchronous filter for instant search bar dropdown matching
+ * against already-loaded live items (strict title/alias matching only).
+ */
+export function quickFilterLocalAnime<T extends SearchableAnime>(
+  query: string,
+  animeList: T[],
+  limit = 10
+): T[] {
+  const rawQuery = (query || '').trim();
+  const spacedQuery = cleanSpacedString(rawQuery);
+  const normQuery = normalizeString(rawQuery);
+  if (!spacedQuery || !normQuery || normQuery.length < 2 || !Array.isArray(animeList) || animeList.length === 0) {
+    return [];
+  }
+
+  const wordStartRe = new RegExp(`(?:^|\\s)${escapeRegexForFuzzy(spacedQuery)}`, 'i');
+  const ranked: Array<{ item: T; score: number }> = [];
+  const seen = new Set<string>();
+
+  for (const anime of animeList) {
+    if (!anime || !anime.id || !anime.title) continue;
+    const idKey = String(anime.id).trim().toLowerCase();
+    if (seen.has(idKey)) continue;
+
+    const candidates = [
+      anime.englishTitle || (anime as any).titleEnglish,
+      anime.title,
+      anime.romajiTitle,
+      anime.japaneseTitle,
+      ...(Array.isArray((anime as any).alternateTitles) ? (anime as any).alternateTitles : []),
+      ...(Array.isArray(anime.synonyms) ? anime.synonyms : []),
+    ].filter((t): t is string => typeof t === 'string' && t.trim().length > 0);
+
+    let bestScore = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      const tSpaced = cleanSpacedString(candidates[i]);
+      const tNorm = normalizeString(candidates[i]);
+      if (!tSpaced || !tNorm) continue;
+      const primaryBoost = i <= 1 ? 20 : 0;
+
+      if (tSpaced === spacedQuery || tNorm === normQuery) {
+        bestScore = Math.max(bestScore, 1000 + primaryBoost);
+      } else if (tSpaced.startsWith(`${spacedQuery} `)) {
+        bestScore = Math.max(bestScore, 920 + primaryBoost);
+      } else if (tSpaced.startsWith(spacedQuery) || (normQuery.length >= 3 && tNorm.startsWith(normQuery))) {
+        bestScore = Math.max(bestScore, 840 + primaryBoost);
+      } else if (wordStartRe.test(tSpaced)) {
+        bestScore = Math.max(bestScore, 740 + primaryBoost);
+      } else if (normQuery.length >= 3 && (tSpaced.includes(spacedQuery) || tNorm.includes(normQuery))) {
+        bestScore = Math.max(bestScore, 620 + primaryBoost);
+      }
+    }
+
+    if (bestScore > 0) {
+      seen.add(idKey);
+      const posterBoost = hasValidPosterForRanking(anime) ? 55 : 0;
+      const dubBoost = (anime as any).dubAvailable ? 15 : 0;
+      const ratingNum = parseFloat(String(anime.rating || '0')) || 0;
+      ranked.push({ item: anime, score: bestScore + posterBoost + dubBoost + Math.min(20, ratingNum * 2) });
+    }
+  }
+
+  return ranked
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map((r) => r.item);
+}
+
 /**
  * Primary Smart Fuzzy Search Function
- * Ranks by:
+ * Ranks strictly by:
  * 1. Exact title / Exact normalized title
- * 2. Normalized title prefix / substring match
- * 3. Exact alias / acronym match
- * 4. Fuzzy match (Similarity score >= 70%)
- * 5. Popularity / Score
+ * 2. Word-start & prefix match on title / English title
+ * 3. Substring match on title / aliases
+ * 4. Known alias / acronym exact match
+ * 5. Tight typo match (Similarity score >= 0.78 on queries >= 4 chars)
+ * 6. Valid poster + Popularity / Score
  */
 export function fuzzySearchAnime(
   query: string, 
@@ -528,66 +605,95 @@ export function fuzzySearchAnime(
 
   const { indexedItems, fuse } = buildSearchIndex(animeList);
 
-  // Ranked buckets:
-  const exactMatches: IndexedItem[] = [];
-  const normalizedMatches: IndexedItem[] = [];
-  const aliasMatches: IndexedItem[] = [];
+  const exactMatches: { item: IndexedItem; score: number }[] = [];
+  const prefixMatches: { item: IndexedItem; score: number }[] = [];
+  const substringMatches: { item: IndexedItem; score: number }[] = [];
+  const aliasMatches: { item: IndexedItem; score: number }[] = [];
   const fuzzyMatches: { item: IndexedItem; score: number }[] = [];
 
   const seenIds = new Set<string>();
+  const wordStartRe = spacedQuery.length >= 2 ? new RegExp(`(?:^|\\s)${escapeRegexForFuzzy(spacedQuery)}`, 'i') : null;
 
-  // 1. First Pass: Scan indexed items for exact, normalized, and alias matches + Levenshtein >= 70%
+  // 1. First Pass: Strict exact, prefix, word-boundary, substring, exact alias, and high-confidence typo matching
   for (const item of indexedItems) {
     if (!passesFilters(item.anime)) continue;
 
     const id = String(item.anime.id);
     const titleRaw = (item.anime.title || '').toLowerCase();
+    const engClean = cleanSpacedString((item.anime as any).englishTitle || (item.anime as any).titleEnglish || '');
 
     // Exact title match
-    if (titleRaw === rawQuery.toLowerCase() || item.titleNorm === normQuery) {
-      exactMatches.push(item);
+    if (titleRaw === rawQuery.toLowerCase() || item.titleNorm === normQuery || (engClean && engClean === spacedQuery)) {
+      exactMatches.push({ item, score: 1000 });
       seenIds.add(id);
       continue;
     }
 
-    // Substring or prefix match on title
-    if (item.titleNorm.includes(normQuery) || normQuery.includes(item.titleNorm)) {
-      normalizedMatches.push(item);
+    // Prefix or whole-word match on title / English title
+    if (
+      item.titleCleanSpaced.startsWith(`${spacedQuery} `) ||
+      (engClean && engClean.startsWith(`${spacedQuery} `))
+    ) {
+      prefixMatches.push({ item, score: 920 });
       seenIds.add(id);
       continue;
     }
 
-    // Alias / acronym / typo dictionary match
-    let isAliasMatch = false;
-    for (const aliasNorm of item.allAliasesNorm) {
-      if (aliasNorm === normQuery || aliasNorm.includes(normQuery) || normQuery.includes(aliasNorm)) {
-        isAliasMatch = true;
-        break;
+    if (
+      item.titleCleanSpaced.startsWith(spacedQuery) ||
+      (engClean && engClean.startsWith(spacedQuery)) ||
+      (normQuery.length >= 3 && item.titleNorm.startsWith(normQuery)) ||
+      (wordStartRe && (wordStartRe.test(item.titleCleanSpaced) || (engClean && wordStartRe.test(engClean))))
+    ) {
+      prefixMatches.push({ item, score: 840 });
+      seenIds.add(id);
+      continue;
+    }
+
+    // Substring match on title (require query >= 3 chars so short 2-char strings don't flood)
+    if (normQuery.length >= 3 && (item.titleNorm.includes(normQuery) || item.titleCleanSpaced.includes(spacedQuery))) {
+      substringMatches.push({ item, score: 700 });
+      seenIds.add(id);
+      continue;
+    }
+
+    // Alias / Romaji / Synonym match (prevent matching 2-letter acronyms inside longer queries!)
+    let bestAliasScore = 0;
+    for (const rawAlias of item.allAliases) {
+      const aliasClean = cleanSpacedString(rawAlias);
+      const aliasNorm = normalizeString(rawAlias);
+      if (!aliasNorm) continue;
+      if (aliasNorm === normQuery || aliasClean === spacedQuery) {
+        bestAliasScore = Math.max(bestAliasScore, 760);
+      } else if (aliasClean.startsWith(`${spacedQuery} `) || (normQuery.length >= 3 && aliasClean.startsWith(spacedQuery))) {
+        bestAliasScore = Math.max(bestAliasScore, 720);
+      } else if (normQuery.length >= 3 && aliasNorm.length >= 3 && (aliasNorm.includes(normQuery) || aliasClean.includes(spacedQuery))) {
+        bestAliasScore = Math.max(bestAliasScore, 640);
       }
     }
-    if (isAliasMatch) {
-      aliasMatches.push(item);
+    if (bestAliasScore > 0) {
+      aliasMatches.push({ item, score: bestAliasScore });
       seenIds.add(id);
       continue;
     }
 
-    // Levenshtein / similarity check against title and aliases (score >= 70%)
-    let maxSim = calculateSimilarity(normQuery, item.titleNorm);
-    for (const aliasNorm of item.allAliasesNorm) {
-      if (aliasNorm.length >= 3) {
-        const sim = calculateSimilarity(normQuery, aliasNorm);
+    // Tight typo check (only when query >= 4 chars, compare against title tokens & full title with >= 0.78 threshold)
+    if (normQuery.length >= 4) {
+      let maxSim = calculateSimilarity(normQuery, item.titleNorm);
+      const titleTokens = item.titleCleanSpaced.split(' ').filter((w) => w.length >= 4);
+      for (const tok of titleTokens) {
+        const sim = calculateSimilarity(normQuery, tok);
         if (sim > maxSim) maxSim = sim;
       }
-    }
-
-    if (maxSim >= 0.68) {
-      fuzzyMatches.push({ item, score: maxSim });
-      seenIds.add(id);
+      if (maxSim >= 0.78) {
+        fuzzyMatches.push({ item, score: maxSim });
+        seenIds.add(id);
+      }
     }
   }
 
-  // 2. Second Pass: Fuse.js search to catch complex tokens/typos not caught in first pass
-  if (fuse) {
+  // 2. Second Pass: Tight Fuse.js title-only pass for multi-word typos (>= 4 chars)
+  if (fuse && spacedQuery.length >= 4) {
     const fuseResults = fuse.search(spacedQuery);
     for (const result of fuseResults) {
       const item = result.item;
@@ -595,35 +701,38 @@ export function fuzzySearchAnime(
       if (seenIds.has(id)) continue;
       if (!passesFilters(item.anime)) continue;
 
-      const fuseScore = 1 - (result.score || 0); // Convert Fuse 0 (best) to 1 (best)
-      if (fuseScore >= 0.5) {
+      const fuseScore = 1 - (result.score || 0);
+      if (fuseScore >= 0.74) {
         fuzzyMatches.push({ item, score: fuseScore });
         seenIds.add(id);
       }
     }
   }
 
-  // Sort fuzzy matches by similarity score descending
-  fuzzyMatches.sort((a, b) => b.score - a.score);
-
-  // Helper score sorter for items inside buckets by popularity / rating
-  const sortByRatingOrPopularity = (a: IndexedItem, b: IndexedItem) => {
-    const rA = parseFloat(String(a.anime.rating || 0)) || 0;
-    const rB = parseFloat(String(b.anime.rating || 0)) || 0;
+  const sortBucket = (a: { item: IndexedItem; score: number }, b: { item: IndexedItem; score: number }) => {
+    const scoreDiff = b.score - a.score;
+    if (Math.abs(scoreDiff) > 5) return scoreDiff;
+    const pA = hasValidPosterForRanking(a.item.anime) ? 1 : 0;
+    const pB = hasValidPosterForRanking(b.item.anime) ? 1 : 0;
+    if (pA !== pB) return pB - pA;
+    const rA = parseFloat(String(a.item.anime.rating || 0)) || 0;
+    const rB = parseFloat(String(b.item.anime.rating || 0)) || 0;
     return rB - rA;
   };
 
-  exactMatches.sort(sortByRatingOrPopularity);
-  normalizedMatches.sort(sortByRatingOrPopularity);
-  aliasMatches.sort(sortByRatingOrPopularity);
+  exactMatches.sort(sortBucket);
+  prefixMatches.sort(sortBucket);
+  substringMatches.sort(sortBucket);
+  aliasMatches.sort(sortBucket);
+  fuzzyMatches.sort(sortBucket);
 
   const combinedIndexedResults = [
-    ...exactMatches,
-    ...normalizedMatches,
-    ...aliasMatches,
-    ...fuzzyMatches.map(f => f.item)
+    ...exactMatches.map((x) => x.item),
+    ...prefixMatches.map((x) => x.item),
+    ...substringMatches.map((x) => x.item),
+    ...aliasMatches.map((x) => x.item),
+    ...fuzzyMatches.map((x) => x.item),
   ];
 
-  // Return deduplicated SearchableAnime array
-  return combinedIndexedResults.map(i => i.anime);
+  return combinedIndexedResults.map((i) => i.anime);
 }

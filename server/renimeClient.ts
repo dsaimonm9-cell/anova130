@@ -745,18 +745,15 @@ function scoreRenimeEpTitleSimilarity(candidateTitle?: string, expectedTitle?: s
   return (2 * common) / (wordsA.size + wordsB.size);
 }
 
-function parseDeclaredRenimeSeasonInfo(infoData: any): { explicitSeasons: number[]; maxCount: number } {
+export function parseDeclaredRenimeSeasonInfo(infoData: any): { explicitSeasons: number[]; maxCount: number } {
   if (!infoData || typeof infoData !== 'object') return { explicitSeasons: [], maxCount: 0 };
   const explicitSet = new Set<number>();
   let maxCount = 0;
-  const rawTotal = Number(infoData.totalSeasons ?? infoData.seasonsCount ?? infoData.seasonCount);
-  if (Number.isFinite(rawTotal) && rawTotal >= 1) {
-    maxCount = Math.min(50, Math.floor(rawTotal));
-  }
-  if (typeof infoData.seasons === 'number' && Number.isFinite(infoData.seasons) && infoData.seasons >= 1) {
-    maxCount = Math.max(maxCount, Math.min(50, Math.floor(infoData.seasons)));
-  } else if (Array.isArray(infoData.seasons)) {
-    for (const item of infoData.seasons) {
+
+  const extractSeasonNums = (arr: any): number[] => {
+    if (!Array.isArray(arr)) return [];
+    const nums: number[] = [];
+    for (const item of arr) {
       const candidate =
         typeof item === 'number'
           ? item
@@ -764,12 +761,82 @@ function parseDeclaredRenimeSeasonInfo(infoData: any): { explicitSeasons: number
           ? Number(item.replace(/[^\d]/g, ''))
           : Number(item?.season ?? item?.seasonNumber ?? item?.number ?? item?.id);
       if (Number.isFinite(candidate) && candidate >= 1 && candidate <= 50) {
-        explicitSet.add(Math.floor(candidate));
+        nums.push(Math.floor(candidate));
       }
     }
+    return Array.from(new Set(nums)).sort((a, b) => a - b);
+  };
+
+  const epListSeasons = (() => {
+    const rawList = Array.isArray(infoData.episodesList) ? infoData.episodesList : [];
+    const sSet = new Set<number>();
+    for (const e of rawList) {
+      const sNum = Number(e?.season);
+      if (Number.isFinite(sNum) && sNum >= 1 && sNum <= 50) {
+        sSet.add(Math.floor(sNum));
+      }
+    }
+    return Array.from(sSet).sort((a, b) => a - b);
+  })();
+  for (const s of epListSeasons) {
+    explicitSet.add(s);
+    if (s > maxCount) maxCount = s;
   }
+
+  const rawTotal = Number(infoData.totalSeasons ?? infoData.seasonsCount ?? infoData.seasonCount);
+  if (Number.isFinite(rawTotal) && rawTotal >= 1) {
+    maxCount = Math.max(maxCount, Math.min(50, Math.floor(rawTotal)));
+  }
+
+  const absorbSeasonArray = (arr: any) => {
+    const parsed = extractSeasonNums(arr);
+    if (parsed.length === 0) return;
+    // AnimeSalt quirk: seasons: [5] / seasonsList: [5] denotes total count 1..5 when episodesList only holds season 1
+    if (
+      parsed.length === 1 &&
+      parsed[0] > 1 &&
+      epListSeasons.length > 0 &&
+      !epListSeasons.includes(parsed[0])
+    ) {
+      maxCount = Math.max(maxCount, parsed[0]);
+      return;
+    }
+    for (const s of parsed) {
+      explicitSet.add(s);
+      if (s > maxCount) maxCount = s;
+    }
+  };
+
+  if (typeof infoData.seasons === 'number' && Number.isFinite(infoData.seasons) && infoData.seasons >= 1) {
+    maxCount = Math.max(maxCount, Math.min(50, Math.floor(infoData.seasons)));
+  } else {
+    absorbSeasonArray(infoData.seasons);
+  }
+  absorbSeasonArray(infoData.seasonsList);
+
   const explicitSeasons = Array.from(explicitSet).sort((a, b) => a - b);
   return { explicitSeasons, maxCount };
+}
+
+export function extractRenimeBucketsFromInfoEpisodesList(infoData: any): RenimeSeasonBucket[] {
+  const rawList = Array.isArray(infoData?.episodesList) ? infoData.episodesList : [];
+  if (rawList.length === 0) return [];
+  const bySeason = new Map<number, any[]>();
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || !item.id) continue;
+    const rawSeason = Number(item.season);
+    const sNum = Number.isFinite(rawSeason) && rawSeason >= 1 && rawSeason <= 50 ? Math.floor(rawSeason) : 1;
+    const list = bySeason.get(sNum) || [];
+    list.push(item);
+    bySeason.set(sNum, list);
+  }
+  const buckets: RenimeSeasonBucket[] = [];
+  for (const [sNum, eps] of bySeason.entries()) {
+    if (eps.length > 0) {
+      buckets.push(summarizeRenimeSeasonBucket(sNum, eps));
+    }
+  }
+  return buckets.sort((a, b) => a.season - b.season);
 }
 
 export function matchEpisodeAcrossSeasonBuckets(
@@ -861,6 +928,27 @@ export function matchEpisodeAcrossSeasonBuckets(
         matchedRelativeEp: ep,
         matchedSeason: exactBucket.season,
       };
+    }
+    // Cumulative/global numbering inside an explicit multi-season bucket
+    // (e.g., WAW Naruto S2 has episodes 58..100 -> S2E1 maps cleanly to episodes[0] = Ep 58;
+    //  Shippuden S11 has episodes 221..242 -> S11E1 maps cleanly to episodes[0] = Ep 221;
+    //  One Piece S20 has episodes 892..943 -> S20E1 maps cleanly to episodes[0] = Ep 892)
+    if (
+      !isMovie &&
+      exactBucket.season > 1 &&
+      exactBucket.minEp > 2 &&
+      ep >= 1 &&
+      ep <= exactBucket.episodes.length
+    ) {
+      const relIndexed = exactBucket.episodes[ep - 1];
+      if (relIndexed?.id) {
+        const provEpNum = Number(relIndexed.episode);
+        return {
+          epObj: relIndexed,
+          matchedRelativeEp: Number.isFinite(provEpNum) && provEpNum > 0 ? provEpNum : ep,
+          matchedSeason: exactBucket.season,
+        };
+      }
     }
   }
 
@@ -995,12 +1083,20 @@ async function resolveProviderEpisodeSources(params: {
         return [afterBang, sub].filter((s) => s.length >= 6);
       })
     : [];
-  const searchTitles = Array.from(
-    new Set([
-      ...titles.filter((t) => t && !isPlaceholderTitle(t) && /[\p{L}\p{N}]/u.test(t)),
-      ...movieSubtitleQueries,
-    ])
-  ).slice(0, 4);
+  const baseSearchList = [
+    ...titles.filter((t) => t && !isPlaceholderTitle(t) && /[\p{L}\p{N}]/u.test(t)),
+    ...movieSubtitleQueries,
+  ];
+  const expandedSearchTitles: string[] = [];
+  for (const t of baseSearchList) {
+    expandedSearchTitles.push(t);
+    // Upstream ReNime search (e.g. WAW) often returns [] for titles with colons like "Naruto: Shippuden"
+    if (/[:\-–]/.test(t)) {
+      const colonNormalized = t.replace(/[:\-–]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (colonNormalized.length >= 3) expandedSearchTitles.push(colonNormalized);
+    }
+  }
+  const searchTitles = Array.from(new Set(expandedSearchTitles)).slice(0, 5);
   if (searchTitles.length === 0) return { items: [], hasMultiAudio: false, hadFailureOrTimeout: false };
 
   let hadFailureOrTimeout = false;
@@ -1170,6 +1266,22 @@ async function resolveProviderEpisodeSources(params: {
         matchedRelativeEp: ep,
         matchedSeason: season,
       };
+    } else if (
+      !isMovie &&
+      initialBucket.season > 1 &&
+      initialBucket.minEp > 2 &&
+      ep >= 1 &&
+      ep <= initialBucket.episodes.length
+    ) {
+      const relIndexed = initialBucket.episodes[ep - 1];
+      if (relIndexed?.id) {
+        const provEpNum = Number(relIndexed.episode);
+        matched = {
+          epObj: relIndexed,
+          matchedRelativeEp: Number.isFinite(provEpNum) && provEpNum > 0 ? provEpNum : ep,
+          matchedSeason: initialBucket.season,
+        };
+      }
     }
   } else {
     matched = matchEpisodeAcrossSeasonBuckets([initialBucket], ep, false, {
@@ -1188,7 +1300,7 @@ async function resolveProviderEpisodeSources(params: {
 
   // Multi-season discovery when ep is absent in initialSeason (e.g. Naruto Shippuden, Demon Slayer, One Piece, Frieren)
   if (!matched && !isMovie) {
-    const seasonMapCacheKey = `renime_smap_v2:${provider}:${bestMatch.id}`;
+    const seasonMapCacheKey = `renime_smap_v3:${provider}:${bestMatch.id}`;
     const cachedMap = getCached<RenimeVerifiedSeasonMap>(seasonMapCacheKey);
     const bucketBySeason = new Map<number, RenimeSeasonBucket>();
     const probedSet = new Set<number>();
@@ -1213,13 +1325,24 @@ async function resolveProviderEpisodeSources(params: {
     }
 
     const { explicitSeasons, maxCount } = parseDeclaredRenimeSeasonInfo(infoData);
+    const infoBuckets = extractRenimeBucketsFromInfoEpisodesList(infoData);
+    for (const ib of infoBuckets) {
+      if (!bucketBySeason.has(ib.season) && ib.episodes.length > 0) {
+        bucketBySeason.set(ib.season, ib);
+      }
+      probedSet.add(ib.season);
+    }
     const declaredMaxSeasons = Math.max(
       maxCount,
       explicitSeasons.length > 0 ? Math.max(...explicitSeasons) : 0,
       bucketBySeason.size > 0 ? Math.max(...Array.from(bucketBySeason.keys())) : 0
     );
+    const infoBucketsCoverAllExplicit =
+      infoBuckets.length > 0 &&
+      explicitSeasons.length > 0 &&
+      explicitSeasons.every((s) => bucketBySeason.has(s));
 
-    if (bucketBySeason.size > 0 && (season <= 1 || bucketBySeason.has(season - 1) || cachedMap?.isComplete)) {
+    if (bucketBySeason.size > 0 && (season <= 1 || bucketBySeason.has(season - 1) || cachedMap?.isComplete || infoBucketsCoverAllExplicit)) {
       matched = matchEpisodeAcrossSeasonBuckets(Array.from(bucketBySeason.values()), ep, false, {
         requestedSeason: season,
         declaredMaxSeasons,
@@ -1770,6 +1893,11 @@ export async function getRenimeEpisodeSources(params: {
   immediatePrequelEpisodes?: number;
   expectedEpisodesCount?: number;
   expectedEpisodeTitle?: string;
+  onProgress?: (partial: {
+    provider: string;
+    items: RenimeCategorizedServer[];
+    hasMultiAudio: boolean;
+  }) => void;
 }): Promise<{
   connected: boolean;
   items: RenimeCategorizedServer[];
@@ -1813,7 +1941,7 @@ export async function getRenimeEpisodeSources(params: {
     return { connected: false, items: [], hasMultiAudio: false, partial: false, incompleteProviders: [] };
   }
 
-  const cacheKey = `renime_ep_src_v4:${params.anilistId || ''}:${params.malId || ''}:${params.isMovie ? 'movie' : 'tv'}:${titleList[0].toLowerCase()}:s${season}:p${prequelEpisodes}:ip${immediatePrequelEpisodes}:e${ep}:${(expectedEpisodeTitle || '').toLowerCase().slice(0, 20)}`;
+  const cacheKey = `renime_ep_src_v5:${params.anilistId || ''}:${params.malId || ''}:${params.isMovie ? 'movie' : 'tv'}:${titleList[0].toLowerCase()}:s${season}:p${prequelEpisodes}:ip${immediatePrequelEpisodes}:e${ep}:${(expectedEpisodeTitle || '').toLowerCase().slice(0, 20)}`;
   const cached = getCached<{
     connected: boolean;
     items: RenimeCategorizedServer[];
@@ -1821,17 +1949,25 @@ export async function getRenimeEpisodeSources(params: {
     partial?: boolean;
     incompleteProviders?: string[];
   }>(cacheKey);
-  if (cached && !cached.partial) return cached;
+  if (cached && !cached.partial) {
+    if (params.onProgress && cached.items.length > 0) {
+      try {
+        params.onProgress({
+          provider: 'renime:cache',
+          items: cached.items,
+          hasMultiAudio: cached.hasMultiAudio,
+        });
+      } catch {}
+    }
+    return cached;
+  }
 
   if (!isAdapterEnabled('renime')) {
     return { connected: false, items: [], hasMultiAudio: false, partial: false, incompleteProviders: [] };
   }
 
-  const healthCheck = await renimeHealth().catch(() => ({ ok: false }));
-  if (!healthCheck.ok) {
-    return { connected: false, items: [], hasMultiAudio: false, partial: true, incompleteProviders: ['renime:health'] };
-  }
-
+  // Query all ReNime providers directly in parallel without blocking on /api/health
+  // (individual providers like watchanimeworld/animesalt can respond in ~1-2s even when /api/health stalls)
   const incompleteProviders = new Set<string>();
   const providerResults = await Promise.all(
     RENIME_PROVIDERS.map(async (provider) => {
@@ -1851,6 +1987,15 @@ export async function getRenimeEpisodeSources(params: {
         })
           .then((r) => {
             if (r.hadFailureOrTimeout) incompleteProviders.add(provider);
+            if (params.onProgress && r.items.length > 0) {
+              try {
+                params.onProgress({
+                  provider: `renime:${provider}`,
+                  items: r.items,
+                  hasMultiAudio: r.hasMultiAudio,
+                });
+              } catch {}
+            }
             return r;
           })
           .catch(() => {
@@ -1864,7 +2009,7 @@ export async function getRenimeEpisodeSources(params: {
           timer = setTimeout(() => {
             incompleteProviders.add(`${provider}:timeout`);
             resolve({ items: [], hasMultiAudio: false, hadFailureOrTimeout: true });
-          }, 10500);
+          }, 6800);
         }),
       ]);
       return result;
@@ -1873,22 +2018,225 @@ export async function getRenimeEpisodeSources(params: {
 
   const allItems: RenimeCategorizedServer[] = [];
   let hasMultiAudio = false;
+  let anyProviderHealthy = false;
   for (const res of providerResults) {
     if (res.hasMultiAudio) hasMultiAudio = true;
+    if (res.items.length > 0 || !res.hadFailureOrTimeout) anyProviderHealthy = true;
     allItems.push(...res.items);
   }
 
   const hadFailureOrTimeout = incompleteProviders.size > 0;
   const payload = {
-    connected: true,
+    connected: anyProviderHealthy || allItems.length > 0,
     items: allItems,
     hasMultiAudio,
     partial: hadFailureOrTimeout,
     incompleteProviders: Array.from(incompleteProviders),
   };
-  // Only cache complete results (never poison renime_ep_src_v2 with partial timeout results)
+  // Only cache complete results (never poison cache with partial timeout results)
   if (!hadFailureOrTimeout) {
     setCached(cacheKey, payload, allItems.length > 0 ? 180 : 15);
   }
   return payload;
 }
+
+export interface RenimeVerifiedHubEpisode {
+  id: string;
+  seasonNumber: number;
+  seasonEpisodeNumber: number;
+  episodeNumber: number;
+  providerEpisodeNumber: number;
+  title: string;
+  thumbnail: string;
+  language?: string;
+}
+
+export interface RenimeVerifiedHubSeason {
+  seasonNumber: number;
+  episodeCount: number;
+  episodeStart: number;
+  episodeEnd: number;
+  episodes: RenimeVerifiedHubEpisode[];
+}
+
+export interface RenimeVerifiedSeasonStructure {
+  provider: RenimeProviderId;
+  slug: string;
+  title: string;
+  poster?: string;
+  totalEpisodes: number;
+  seasons: RenimeVerifiedHubSeason[];
+}
+
+export async function renimeGetVerifiedSeasonStructure(params: {
+  titles: string[];
+  anilistId?: number | null;
+  malId?: number | null;
+  isMovie?: boolean;
+}): Promise<RenimeVerifiedSeasonStructure | null> {
+  if (params.isMovie || !isAdapterEnabled('renime')) return null;
+
+  const cleanTitles = Array.from(
+    new Set(
+      (params.titles || [])
+        .map((t) => String(t || '').trim())
+        .filter((t) => t && !isPlaceholderTitle(t) && /[\p{L}\p{N}]/u.test(t))
+    )
+  );
+  if (cleanTitles.length === 0) return null;
+
+  const cacheKey = `renime_hub_struct_v1:${params.anilistId || ''}:${params.malId || ''}:${cleanTitles[0].toLowerCase()}`;
+  const cached = getCached<RenimeVerifiedSeasonStructure | null>(cacheKey);
+  if (cached !== null) return cached;
+
+  const searchQueries: string[] = [];
+  for (const t of cleanTitles) {
+    searchQueries.push(t);
+    if (/[:\-–]/.test(t)) {
+      const stripped = t.replace(/[:\-–]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (stripped.length >= 3) searchQueries.push(stripped);
+    }
+  }
+  const uniqueQueries = Array.from(new Set(searchQueries)).slice(0, 4);
+
+  const toAsciiSlug = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/['’]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+
+  const providerOrder: RenimeProviderId[] = ['watchanimeworld', 'animesalt'];
+  let resolvedHub: RenimeVerifiedSeasonStructure | null = null;
+
+  for (const provider of providerOrder) {
+    let best: { id: string; title: string; score: number } | null = null;
+    for (const q of uniqueQueries) {
+      const sRes = await renimeSearch(q, provider).catch(() => null);
+      const items: any[] = Array.isArray(sRes?.data?.data?.items)
+        ? sRes.data.data.items
+        : Array.isArray(sRes?.data?.items)
+        ? sRes.data.items
+        : [];
+      for (const item of items) {
+        const sc = scoreRenimeSearchItem(item, cleanTitles, false);
+        if (sc > (best?.score ?? -1)) {
+          best = { id: String(item.id), title: String(item.title), score: sc };
+        }
+      }
+      if (best && best.score >= 90) break;
+    }
+
+    let preloadedInfo: any = null;
+    if (!best || best.score < 60) {
+      const slugCandidates = Array.from(new Set(cleanTitles.map(toAsciiSlug).filter((s) => s.length >= 3))).slice(0, 3);
+      for (const slug of slugCandidates) {
+        const infoRes = await renimeGetInfo(slug, provider).catch(() => null);
+        const infoD = infoRes?.data?.data || infoRes?.data || null;
+        const infoTitle = String(infoD?.title || '').trim();
+        const rawFmt = String(infoD?.type || '').toLowerCase();
+        if (rawFmt === 'movie' || rawFmt === 'film') continue;
+        if (infoTitle && titlesMatchStrictly(infoTitle, cleanTitles[0], { formatA: 'TV', formatB: 'TV' })) {
+          best = { id: slug, title: infoTitle, score: 95 };
+          preloadedInfo = infoD;
+          break;
+        }
+      }
+    }
+
+    if (!best || best.score < 60) continue;
+
+    if (!preloadedInfo) {
+      const infoRes = await renimeGetInfo(best.id, provider).catch(() => null);
+      preloadedInfo = infoRes?.data?.data || infoRes?.data || null;
+    }
+    if (!preloadedInfo) continue;
+
+    const { explicitSeasons, maxCount } = parseDeclaredRenimeSeasonInfo(preloadedInfo);
+    const infoBuckets = extractRenimeBucketsFromInfoEpisodesList(preloadedInfo);
+    const bucketMap = new Map<number, RenimeSeasonBucket>();
+    for (const b of infoBuckets) {
+      if (b.episodes.length > 0) bucketMap.set(b.season, b);
+    }
+
+    const expectedSeasonNums =
+      explicitSeasons.length > 0
+        ? explicitSeasons
+        : maxCount >= 1
+        ? Array.from({ length: maxCount }, (_, i) => i + 1)
+        : Array.from(bucketMap.keys()).sort((a, b) => a - b);
+
+    // Fetch missing season episode lists only when info.episodesList did not already cover them
+    const missingSeasons = expectedSeasonNums.filter((s) => !bucketMap.has(s));
+    if (missingSeasons.length > 0 && (provider === 'watchanimeworld' || expectedSeasonNums.length <= 24)) {
+      for (let i = 0; i < missingSeasons.length; i += 6) {
+        const chunk = missingSeasons.slice(i, i + 6);
+        const results = await Promise.all(
+          chunk.map(async (sNum) => {
+            const r = await renimeGetEpisodes(best!.id, sNum, provider).catch(() => null);
+            return { sNum, eps: extractRenimeEpisodesList(r) };
+          })
+        );
+        for (const r of results) {
+          if (r.eps.length > 0) {
+            bucketMap.set(r.sNum, summarizeRenimeSeasonBucket(r.sNum, r.eps));
+          }
+        }
+      }
+    }
+
+    const orderedSeasons = Array.from(bucketMap.values())
+      .filter((b) => b.episodes.length > 0)
+      .sort((a, b) => a.season - b.season);
+
+    if (orderedSeasons.length === 0) continue;
+
+    const seasons: RenimeVerifiedHubSeason[] = orderedSeasons.map((b) => {
+      const episodes: RenimeVerifiedHubEpisode[] = b.episodes.map((epItem: any, idx: number) => {
+        const rawProvNum = Number(epItem?.episode);
+        const provEpNum = Number.isFinite(rawProvNum) && rawProvNum > 0 ? Math.floor(rawProvNum) : idx + 1;
+        const relEpNum = idx + 1;
+        return {
+          id: String(epItem.id || `${best!.id}-s${b.season}-ep-${provEpNum}`),
+          seasonNumber: b.season,
+          seasonEpisodeNumber: relEpNum,
+          episodeNumber: provEpNum,
+          providerEpisodeNumber: provEpNum,
+          title: cleanMetadataText(String(epItem.title || '')) || `Episode ${relEpNum}`,
+          thumbnail: sanitizeRenimeCategoryImage(epItem.image || epItem.thumbnail),
+          language: typeof epItem.language === 'string' ? epItem.language.trim() : undefined,
+        };
+      });
+      const epNums = episodes.map((e) => e.providerEpisodeNumber);
+      return {
+        seasonNumber: b.season,
+        episodeCount: episodes.length,
+        episodeStart: epNums.length > 0 ? Math.min(...epNums) : 1,
+        episodeEnd: epNums.length > 0 ? Math.max(...epNums) : episodes.length,
+        episodes,
+      };
+    });
+
+    const totalEpisodes = seasons.reduce((sum, s) => sum + s.episodeCount, 0);
+    // Prefer WatchAnimeWorld whenever it has multi-season / complete verified structure; only fall back to AnimeSalt if WAW absent
+    if (seasons.length > 0) {
+      resolvedHub = {
+        provider,
+        slug: best.id,
+        title: String(preloadedInfo.title || best.title || cleanTitles[0]).trim(),
+        poster: sanitizeRenimeCategoryImage(preloadedInfo.image || preloadedInfo.poster) || undefined,
+        totalEpisodes,
+        seasons,
+      };
+      break;
+    }
+  }
+
+  if (resolvedHub) {
+    setCached(cacheKey, resolvedHub, 600);
+  }
+  return resolvedHub;
+}
+

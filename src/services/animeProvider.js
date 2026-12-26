@@ -1595,6 +1595,39 @@ export function normalizeShow(rawShow, providerId = 'anivault', providerName = '
 // PLUGGABLE PROVIDER ADAPTERS
 // =============================================================================
 
+const inFlightCatServerFetches = new Map();
+
+async function fetchCategorizedServersCoalesced(url, options = {}, timeoutMs = 22000) {
+  const externalSignal = options?.signal;
+  if (externalSignal?.aborted) return null;
+
+  const existing = inFlightCatServerFetches.get(url);
+  if (existing) {
+    if (!externalSignal) return existing;
+    return new Promise((resolve) => {
+      if (externalSignal.aborted) return resolve(null);
+      const onAbort = () => resolve(null);
+      externalSignal.addEventListener('abort', onAbort, { once: true });
+      existing.then(
+        (val) => {
+          externalSignal.removeEventListener('abort', onAbort);
+          resolve(externalSignal.aborted ? null : val);
+        },
+        () => {
+          externalSignal.removeEventListener('abort', onAbort);
+          resolve(null);
+        }
+      );
+    });
+  }
+
+  const reqPromise = fetchJsonWithTimeout(url, options, timeoutMs).finally(() => {
+    inFlightCatServerFetches.delete(url);
+  });
+  inFlightCatServerFetches.set(url, reqPromise);
+  return reqPromise;
+}
+
 async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
   const externalSignal = options?.signal;
@@ -1996,7 +2029,7 @@ export const aniVaultProviderAdapter = {
       params.set('ep', String(ep));
       params.set('type', preferredLang === 'sub' ? 'sub' : 'dub');
 
-      catRes = await fetchJsonWithTimeout(`/api/anivault/categorized-servers?${params.toString()}`, fetchOpts?.signal ? { signal: fetchOpts.signal } : {}, 22000);
+      catRes = await fetchCategorizedServersCoalesced(`/api/anivault/categorized-servers?${params.toString()}`, fetchOpts?.signal ? { signal: fetchOpts.signal } : {}, 22000);
       if (!catRes?.success) return null;
       if (!matchesRequestedAnimeAndEp({ anilistId, malId, title, aliases: callerAliases, format: reqFormat, ep, payload: catRes })) return null;
     }
@@ -2282,7 +2315,7 @@ export const anivexaBackupAdapter = {
       params.set('ep', String(ep));
       params.set('type', preferredLang === 'sub' ? 'sub' : 'dub');
 
-      catRes = await fetchJsonWithTimeout(`/api/anivault/categorized-servers?${params.toString()}`, fetchOpts?.signal ? { signal: fetchOpts.signal } : {}, 22000);
+      catRes = await fetchCategorizedServersCoalesced(`/api/anivault/categorized-servers?${params.toString()}`, fetchOpts?.signal ? { signal: fetchOpts.signal } : {}, 22000);
       if (!catRes?.success) return null;
       if (!matchesRequestedAnimeAndEp({ anilistId, malId, title, aliases: callerAliases, format: reqFormat, ep, payload: catRes })) {
         return null;
@@ -2375,7 +2408,10 @@ export const anivexaBackupAdapter = {
       episode: ep,
       anilistId: anilistId || catRes.anilistId,
       partial: Boolean(catRes.partial),
+      isSingleAdapterBackup: true,
+      adapterId: 'anivexa',
       ...(Array.isArray(catRes.incompleteProviders) ? { incompleteProviders: catRes.incompleteProviders } : {}),
+      ...(catRes.providerStatus && typeof catRes.providerStatus === 'object' ? { providerStatus: catRes.providerStatus } : {}),
       categories: { ...categories, hls: hlsList },
       episodeDownloads: Array.isArray(catRes.episodeDownloads) ? catRes.episodeDownloads : extracted.downloads || [],
       hasSub: (categories.sub || []).length > 0,
@@ -2845,6 +2881,14 @@ function mergeServerCategoriesAdditively(primaryRes, backupRes) {
   if (!primaryRes) return backupRes;
   if (!backupRes) return primaryRes;
 
+  const getProviderScopeToken = (srv) => {
+    const raw = String(srv?.provider || srv?.source || srv?.railwaySource || '').trim().toLowerCase();
+    if (!raw) return '';
+    const parts = raw.split(':').filter(Boolean);
+    if (parts[0] === 'ext' && parts.length >= 2) return parts.slice(0, 3).join(':');
+    return parts.length >= 2 && parts[1] ? `${parts[0]}:${parts[1]}` : parts[0];
+  };
+
   const mergeLists = (prim = [], bkp = []) => {
     const out = [];
     const seen = new Set();
@@ -2852,15 +2896,18 @@ function mergeServerCategoriesAdditively(primaryRes, backupRes) {
       if (!s) continue;
       const cleanName = sanitizeServerLabel(s, '');
       if (!cleanName || isPlaceholderServerLabel(cleanName)) continue;
-      const urlKey = String(s.embedUrl || s.streamUrl || s.url || '').trim().toLowerCase();
+      const urlKey = String(s.embedUrl || s.streamUrl || s.url || '').trim().replace(/\/+$/, '').toLowerCase();
       if (isBrokenUpstreamServerOrUrl(urlKey, cleanName, s.provider || '')) continue;
-      const baseProv = String(s.provider || '').trim().toLowerCase().split(':')[0];
+      const provScope = getProviderScopeToken(s);
       const normLang = String(s.lang || s.audioLanguage || s.audioLang || '').trim().toLowerCase();
+      const normPlayback = String(s.playbackType || s.playbackMode || '').trim().toLowerCase();
       const normTrack =
         s.audioTrack !== undefined && s.audioTrack !== null
           ? String(s.audioTrack).trim().toLowerCase()
           : '';
-      const key = `${baseProv}::${cleanName.toLowerCase()}::${String(s.playbackType || '').toLowerCase()}::${normLang}::${normTrack}::${urlKey}`;
+      const key = urlKey
+        ? `url::${provScope}::${urlKey}::${normLang}::${normPlayback}::${normTrack}`
+        : `id::${provScope}::${String(s.id || '').trim().toLowerCase()}::${cleanName.toLowerCase()}::${normPlayback}::${normLang}::${normTrack}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(cleanName !== s.name ? { ...s, name: cleanName } : s);
@@ -2897,9 +2944,50 @@ function mergeServerCategoriesAdditively(primaryRes, backupRes) {
     }
   }
 
+  // Merge provider status & incompleteProviders without ever clobbering partial: true to false prematurely
+  const prevStatus = primaryRes?.providerStatus && typeof primaryRes.providerStatus === 'object' ? primaryRes.providerStatus : {};
+  const nextStatus = backupRes?.providerStatus && typeof backupRes.providerStatus === 'object' ? backupRes.providerStatus : {};
+  const isDoneStatus = (e) => {
+    const st = String(e?.status || '').toLowerCase();
+    return st === 'ok' || st === 'complete' || st === 'completed';
+  };
+  const isIncompleteStatus = (e) => {
+    const st = String(e?.status || '').toLowerCase();
+    return st === 'partial' || st === 'timeout' || st === 'error' || st === 'cooldown';
+  };
+  const mergedProviderStatus = { ...prevStatus };
+  for (const [pk, pv] of Object.entries(nextStatus)) {
+    if (isDoneStatus(prevStatus[pk]) && isIncompleteStatus(pv)) continue;
+    mergedProviderStatus[pk] = pv;
+  }
+
+  const prevInc = Array.isArray(primaryRes?.incompleteProviders) ? primaryRes.incompleteProviders.filter(Boolean) : [];
+  const nextInc = Array.isArray(backupRes?.incompleteProviders) ? backupRes.incompleteProviders.filter(Boolean) : [];
+  const incompleteSet = new Set(backupRes?.isSingleAdapterBackup ? prevInc : nextInc.length > 0 || backupRes?.partial === false ? nextInc : prevInc);
+  if (backupRes?.isSingleAdapterBackup && backupRes?.partial === false && nextInc.length === 0) {
+    incompleteSet.delete(String(backupRes.adapterId || 'anivexa').toLowerCase());
+  } else if (!backupRes?.isSingleAdapterBackup) {
+    for (const [pk, pv] of Object.entries(mergedProviderStatus)) {
+      if (isIncompleteStatus(pv) && !isDoneStatus(nextStatus[pk])) {
+        if (backupRes?.partial !== false || nextInc.includes(pk)) {
+          incompleteSet.add(pk);
+        }
+      }
+    }
+  }
+  const mergedIncompleteProviders = Array.from(incompleteSet);
+  const mergedPartial = backupRes?.isSingleAdapterBackup
+    ? Boolean(mergedIncompleteProviders.length > 0 || primaryRes.partial || backupRes.partial)
+    : Boolean(
+        mergedIncompleteProviders.length > 0 ||
+          (backupRes?.partial !== undefined ? backupRes.partial : primaryRes.partial)
+      );
+
   return {
     ...primaryRes,
-    partial: Boolean(primaryRes.partial && backupRes.partial),
+    partial: mergedPartial,
+    incompleteProviders: mergedIncompleteProviders,
+    ...(Object.keys(mergedProviderStatus).length > 0 ? { providerStatus: mergedProviderStatus } : {}),
     categories: mergedCategories,
     episodeDownloads: mergedDownloads,
     hasSub: (mergedCategories.sub || []).length > 0,

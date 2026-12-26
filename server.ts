@@ -94,6 +94,7 @@ import {
   movieApiSearch,
   type ApiProviderKey,
 } from './server/providers/adapters/index.ts';
+import { zanixGetHome } from './server/providers/adapters/zanixAdapter.ts';
 import { cartoonService } from './server/cartoon/service.ts';
 
 async function startServer() {
@@ -719,7 +720,8 @@ async function startServer() {
           pageInfo: { total: 0, currentPage: page, lastPage: 1, hasNextPage: false, perPage: limit },
         });
       }
-      const searchRes = await aniVaultSearchPaged(q, limit, page);
+      const quick = req.query.quick === '1' || req.query.quick === 'true' || req.query.mode === 'quick';
+      const searchRes = await aniVaultSearchPaged(q, limit, page, { quick });
       res.setHeader('Cache-Control', 'public, max-age=180, s-maxage=180');
       return res.json({
         success: true,
@@ -748,6 +750,126 @@ async function startServer() {
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'AniVault catalogue failed' });
+    }
+  });
+
+  // Compact pre-warmed Home bootstrap bundle for instant first-paint on Home page
+  const FAST_HOME_FRESH_MS = 3 * 60 * 1000;
+  const FAST_HOME_STALE_MS = 30 * 60 * 1000;
+  let fastHomeCache: { payload: any; updatedAt: number } | null = null;
+  let fastHomeInFlight: Promise<any> | null = null;
+
+  const trimFastHomeCard = (raw: any) => {
+    if (!raw || !raw.id || !raw.title) return null;
+    return {
+      id: raw.id,
+      anilistId: raw.anilistId || raw.al_id,
+      malId: raw.malId || raw.mal_id,
+      zanixId: raw.zanixId,
+      zanixSlug: raw.zanixSlug,
+      provider: raw.provider,
+      title: raw.title,
+      englishTitle: raw.englishTitle,
+      romajiTitle: raw.romajiTitle,
+      poster: raw.poster,
+      posterCandidates: Array.isArray(raw.posterCandidates) ? raw.posterCandidates.slice(0, 3) : undefined,
+      banner: raw.banner,
+      genres: Array.isArray(raw.genres) ? raw.genres.slice(0, 4) : [],
+      episodes: raw.episodes,
+      totalEpisodes: raw.totalEpisodes,
+      rating: raw.rating,
+      format: raw.format,
+      type: raw.type,
+      status: raw.status,
+      year: raw.year,
+      season_year: raw.season_year,
+      subAvailable: raw.subAvailable,
+      dubAvailable: raw.dubAvailable,
+      hindiAvailable: raw.hindiAvailable,
+      language: raw.language,
+      availableDubs: raw.availableDubs,
+      categories: raw.categories,
+      source: raw.source,
+    };
+  };
+
+  const withRaceTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+    Promise.race([
+      promise.catch(() => fallback),
+      new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+    ]);
+
+  const buildFastHomeBundle = async () => {
+    const [catalogueRes, homeRes, actionRes, zanixRes] = await Promise.all([
+      withRaceTimeout(aniVaultGetCatalogue(), 5500, { season: null, seasonYear: null, seasonal: [], banners: {} }),
+      withRaceTimeout(aniVaultGetHome(), 5500, null),
+      withRaceTimeout(aniVaultGetGenre('Action', 1), 4500, []),
+      withRaceTimeout(zanixGetHome(), 4500, null),
+    ]);
+
+    const trimList = (arr: any[], max = 20) =>
+      (Array.isArray(arr) ? arr : []).slice(0, max).map(trimFastHomeCard).filter(Boolean);
+
+    const seasonal = trimList(catalogueRes?.seasonal || [], 32);
+    const trending = trimList(homeRes?.trending || seasonal, 18);
+    const mostPopular = trimList(homeRes?.mostPopular || seasonal, 18);
+    const newAdded = trimList(homeRes?.newAdded || seasonal, 20);
+    const latestEpisode = trimList(homeRes?.latestEpisode || [], 18);
+    const movies = trimList(homeRes?.movies || [], 16);
+    const action = trimList(actionRes || [], 16);
+    const zanixTop = zanixRes?.ok
+      ? [
+          ...(Array.isArray(zanixRes.top10) ? zanixRes.top10 : []),
+          ...(Array.isArray(zanixRes.spotlight) ? zanixRes.spotlight : []),
+          ...(Array.isArray(zanixRes.newAdded) ? zanixRes.newAdded : []),
+        ].slice(0, 18)
+      : [];
+
+    const payload = rewriteImageUrls({
+      seasonal,
+      trending,
+      mostPopular,
+      newAdded,
+      latestEpisode,
+      movies,
+      action,
+      zanixTop,
+      generatedAt: Date.now(),
+    });
+
+    if (trending.length > 0 || seasonal.length > 0) {
+      fastHomeCache = { payload, updatedAt: Date.now() };
+    }
+    return payload;
+  };
+
+  const warmFastHomeBundle = () => {
+    if (!fastHomeInFlight) {
+      fastHomeInFlight = buildFastHomeBundle().finally(() => {
+        fastHomeInFlight = null;
+      });
+    }
+    return fastHomeInFlight;
+  };
+
+  app.get('/api/home/fast', async (_req, res) => {
+    try {
+      const now = Date.now();
+      if (fastHomeCache) {
+        const age = now - fastHomeCache.updatedAt;
+        if (age > FAST_HOME_FRESH_MS) {
+          warmFastHomeBundle().catch(() => {});
+        }
+        if (age <= FAST_HOME_STALE_MS) {
+          res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=600');
+          return res.json({ success: true, cached: true, data: fastHomeCache.payload });
+        }
+      }
+      const data = await warmFastHomeBundle();
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=600');
+      return res.json({ success: true, cached: false, data });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Fast home bundle failed' });
     }
   });
 
@@ -816,10 +938,13 @@ async function startServer() {
       const alIdRaw = req.query.alId || req.query.anilistId;
       const malIdRaw = req.query.malId;
       const format = typeof req.query.type === 'string' ? req.query.type : (typeof req.query.format === 'string' ? req.query.format : undefined);
+      const seasonRaw = Number(req.query.season);
+      const season = Number.isFinite(seasonRaw) && seasonRaw >= 1 && seasonRaw <= 50 ? Math.trunc(seasonRaw) : undefined;
       const explicitIds = {
         anilistId: alIdRaw && /^\d+$/.test(String(alIdRaw)) ? Number(alIdRaw) : undefined,
         malId: malIdRaw && /^\d+$/.test(String(malIdRaw)) ? Number(malIdRaw) : undefined,
         format,
+        season,
       };
       if (!id) return res.status(400).json({ success: false, error: 'Missing anime id' });
       const episodes = await aniVaultGetEpisodes(id, titleHint, explicitIds);
@@ -1459,7 +1584,8 @@ async function startServer() {
     try {
       const q = String(req.query.q || req.query.keyword || req.query.query || '').trim();
       if (!q) return res.json({ success: true, data: [] });
-      const results = await aniVaultSearch(q, 25);
+      const quick = req.query.quick === '1' || req.query.quick === 'true' || req.query.mode === 'quick';
+      const results = await aniVaultSearch(q, 25, 1, { quick });
       res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=300');
       return res.json({ success: true, data: rewriteImageUrls(results) });
     } catch (err: any) {
@@ -1609,10 +1735,13 @@ async function startServer() {
       const alIdRaw = req.query.alId || req.query.anilistId;
       const malIdRaw = req.query.malId;
       const format = typeof req.query.type === 'string' ? req.query.type : (typeof req.query.format === 'string' ? req.query.format : undefined);
+      const seasonRaw = Number(req.query.season);
+      const season = Number.isFinite(seasonRaw) && seasonRaw >= 1 && seasonRaw <= 50 ? Math.trunc(seasonRaw) : undefined;
       const explicitIds = {
         anilistId: alIdRaw && /^\d+$/.test(String(alIdRaw)) ? Number(alIdRaw) : undefined,
         malId: malIdRaw && /^\d+$/.test(String(malIdRaw)) ? Number(malIdRaw) : undefined,
         format,
+        season,
       };
       if (!id) return res.status(400).json({ success: false, error: 'Missing anime id' });
       const episodes = await aniVaultGetEpisodes(id, titleHint, explicitIds);
@@ -5689,6 +5818,11 @@ Return ONLY JSON: { "animeName": "...", "category": "..." }`;
 
   const serverInstance = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Full-Stack Server] Running on http://0.0.0.0:${PORT}`);
+    // Pre-warm Home bundle asynchronously right after listening so first visitor never hits cold upstream APIs
+    setTimeout(() => {
+      warmFastHomeBundle().catch(() => {});
+      aniVaultGetBulkCatalogue(5).catch(() => {});
+    }, 200);
     // Boot Telegram Bot Long Polling Background Engine
     try {
       startTelegramPolling();

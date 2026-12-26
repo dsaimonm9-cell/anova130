@@ -3,9 +3,10 @@ import { Anime } from '../types';
 import { ref, get, set, onValue } from "@firebase/database";
 import { db, isFirebaseConfigured } from "./firebase";
 import { getCustomAnimes } from "./firebaseSync";
-import { fuzzySearchAnime, buildSearchIndex, generateAutoAliases, normalizeString, suggestCorrectedKeyword, isMovieItem } from "./fuzzySearch";
+import { fuzzySearchAnime, quickFilterLocalAnime, buildSearchIndex, generateAutoAliases, normalizeString, suggestCorrectedKeyword, isMovieItem } from "./fuzzySearch";
 import { enrichAnimeWithMetadata, isInvalidImage, getCachedMetadata, cleanTitleForMetadataSearch } from '../services/animeMetadataService';
 import { COMPREHENSIVE_ANIME_CATALOG } from '../data/animeDatabase';
+import { readHomeSnapshot } from './homeCache';
 import {
   buildAnimeIdentityQueryParams,
   buildCanonicalAnimePayload,
@@ -232,18 +233,42 @@ export function normalizeAndCleanEpisodes(eps: any[], animeType?: string): any[]
   };
 
   const mapped = eps.map(ep => {
-    const num = Number(ep.episodeNumber !== undefined ? ep.episodeNumber : ep.number);
+    const rawNum = ep.number !== undefined ? ep.number : (ep.seasonEpisodeNumber !== undefined ? ep.seasonEpisodeNumber : ep.episodeNumber);
+    const num = Number(rawNum);
+    const rawProviderEpNum = Number(
+      ep.providerEpisodeNumber !== undefined
+        ? ep.providerEpisodeNumber
+        : ep.globalEpisodeNumber !== undefined
+        ? ep.globalEpisodeNumber
+        : ep.episodeNumber !== undefined
+        ? ep.episodeNumber
+        : num
+    );
+    const seasonNumber =
+      ep.seasonNumber !== undefined && ep.seasonNumber !== null && Number.isFinite(Number(ep.seasonNumber)) && Number(ep.seasonNumber) >= 1
+        ? Math.trunc(Number(ep.seasonNumber))
+        : 1;
+    const seasonEpisodeNumber =
+      ep.seasonEpisodeNumber !== undefined && ep.seasonEpisodeNumber !== null && Number.isFinite(Number(ep.seasonEpisodeNumber))
+        ? Math.trunc(Number(ep.seasonEpisodeNumber))
+        : num;
+    const providerEpisodeNumber = Number.isFinite(rawProviderEpNum) && rawProviderEpNum > 0 ? Math.trunc(rawProviderEpNum) : num;
     return {
       ...ep,
+      seasonNumber,
+      seasonEpisodeNumber,
       number: num,
-      episodeNumber: num,
+      episodeNumber: providerEpisodeNumber,
+      providerEpisodeNumber,
+      globalEpisodeNumber: Number.isFinite(Number(ep.globalEpisodeNumber)) ? Number(ep.globalEpisodeNumber) : providerEpisodeNumber,
+      providerEpisodeId: ep.providerEpisodeId || ep.id,
       title: ep.title || `Episode ${num}`,
       thumbnail: ep.thumbnail || '',
       videoSources: ep.videoSources || ep.video_sources || {}
     };
   }).filter(ep => {
-    // Validate every episode before adding: episodeNumber must exist
-    if (isNaN(ep.episodeNumber) || ep.episodeNumber === null || ep.episodeNumber === undefined) {
+    // Validate every episode before adding: number/episodeNumber must exist
+    if (isNaN(ep.number) || ep.number === null || ep.number === undefined) {
       return false;
     }
     return true;
@@ -257,47 +282,51 @@ export function normalizeAndCleanEpisodes(eps: any[], animeType?: string): any[]
     return true;
   });
 
-  // Keep the longest full episode if duplicate episode numbers exist
-  const dedupedByNum: Record<number, any> = {};
+  // Keep the longest full episode if duplicate season+episode numbers exist (preventing S1E1 and S2E1 from colliding)
+  const dedupedByKey: Record<string, any> = {};
   healthyEpisodes.forEach(ep => {
-    const epNum = ep.episodeNumber;
-    const existing = dedupedByNum[epNum];
+    const epKey = `${ep.seasonNumber}::${ep.number}::${ep.episodeNumber}`;
+    const existing = dedupedByKey[epKey];
     if (!existing) {
-      dedupedByNum[epNum] = ep;
+      dedupedByKey[epKey] = ep;
     } else {
       const existingDuration = Number(existing.duration || existing.lengthSeconds || existing.durationInSeconds || existing.duration_seconds || 0);
       const epDuration = Number(ep.duration || ep.lengthSeconds || ep.durationInSeconds || ep.duration_seconds || 0);
       if (epDuration > existingDuration) {
-        dedupedByNum[epNum] = ep;
+        dedupedByKey[epKey] = ep;
       }
     }
   });
 
-  const sortedByNum = Object.values(dedupedByNum).sort((a, b) => Number(a.episodeNumber) - Number(b.episodeNumber));
+  const sortedByNum = Object.values(dedupedByKey).sort((a, b) => {
+    if (Number(a.seasonNumber) !== Number(b.seasonNumber)) {
+      return Number(a.seasonNumber) - Number(b.seasonNumber);
+    }
+    return Number(a.number) - Number(b.number);
+  });
 
-  // Detect and filter out duplicate YouTube IDs across all episodes to ensure uniqueness
-  // "Never assign the same video to multiple episode numbers"
-  const seenVideoIdsByLanguage: Record<string, Set<string>> = {
-    sub: new Set<string>(),
-    eng_dub: new Set<string>(),
-    hindi_dub: new Set<string>(),
-    other: new Set<string>()
-  };
+  // Detect and filter out duplicate YouTube IDs per season+language to ensure uniqueness within a season
+  const seenVideoIdsByScope: Record<string, Set<string>> = {};
 
   const finalEpisodes: any[] = [];
   sortedByNum.forEach(ep => {
     const sources = ep.videoSources || {};
     let isDuplicateVideo = false;
+    const scopePrefix = `s${ep.seasonNumber || 1}:`;
 
     ['sub', 'eng_dub', 'hindi_dub', 'other'].forEach(lang => {
       const src = sources[lang];
       if (src && src.enabled && src.url) {
         const ytId = getYoutubeId(src.url);
         if (ytId) {
-          if (seenVideoIdsByLanguage[lang].has(ytId)) {
+          const scopeKey = `${scopePrefix}${lang}`;
+          if (!seenVideoIdsByScope[scopeKey]) {
+            seenVideoIdsByScope[scopeKey] = new Set<string>();
+          }
+          if (seenVideoIdsByScope[scopeKey].has(ytId)) {
             isDuplicateVideo = true;
           } else {
-            seenVideoIdsByLanguage[lang].add(ytId);
+            seenVideoIdsByScope[scopeKey].add(ytId);
           }
         }
       }
@@ -308,8 +337,13 @@ export function normalizeAndCleanEpisodes(eps: any[], animeType?: string): any[]
     }
   });
 
-  // Sort final episodes by episodeNumber in ascending order
-  return finalEpisodes.sort((a, b) => Number(a.episodeNumber) - Number(b.episodeNumber));
+  // Sort final episodes by seasonNumber then relative episode number in ascending order
+  return finalEpisodes.sort((a, b) => {
+    if (Number(a.seasonNumber) !== Number(b.seasonNumber)) {
+      return Number(a.seasonNumber) - Number(b.seasonNumber);
+    }
+    return Number(a.number) - Number(b.number);
+  });
 }
 
 export const CORE_CATEGORIES = new Set([
@@ -681,6 +715,7 @@ const CACHE_TTL = 10 * 60 * 1000; // 10 minutes cache TTL for ultimate speed
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 const activePromises = new Map<string, Promise<any>>();
+const suggestionsResponseCache = new Map<string, { items: any[]; ts: number }>();
 
 export function dedupeRequest<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
   let active = activePromises.get(key);
@@ -695,6 +730,53 @@ export function dedupeRequest<T>(key: string, fetcher: () => Promise<T>): Promis
     activePromises.set(key, active);
   }
   return active;
+}
+
+export function getInstantLocalSuggestions(query: string, extraItems: any[] = []): any[] {
+  const cleanQ = String(query || '').trim();
+  if (cleanQ.length < 2) return [];
+
+  const cacheKey = cleanQ.toLowerCase();
+  const cachedExact = suggestionsResponseCache.get(cacheKey);
+  if (cachedExact && Date.now() - cachedExact.ts < 180000 && cachedExact.items.length > 0) {
+    return cachedExact.items;
+  }
+
+  const pool: any[] = [];
+  for (const entry of suggestionsResponseCache.values()) {
+    if (Array.isArray(entry?.items)) {
+      pool.push(...entry.items);
+    }
+  }
+  if (Array.isArray(extraItems) && extraItems.length > 0) {
+    pool.push(...extraItems);
+  }
+
+  try {
+    const snap = readHomeSnapshot();
+    if (snap) {
+      if (Array.isArray(snap.allCatalogAnime)) pool.push(...snap.allCatalogAnime);
+      if (Array.isArray(snap.top10Anime)) pool.push(...snap.top10Anime);
+      if (Array.isArray(snap.zanixDiscoveryAnime)) pool.push(...snap.zanixDiscoveryAnime);
+      if (Array.isArray(snap.mustWatchFilmsAnime)) pool.push(...snap.mustWatchFilmsAnime);
+      if (Array.isArray(snap.dynamicSectionsList)) {
+        for (const sec of snap.dynamicSectionsList) {
+          if (Array.isArray(sec?.items)) pool.push(...sec.items);
+        }
+      }
+      if (Array.isArray(snap.multiSourceSections)) {
+        for (const sec of snap.multiSourceSections) {
+          if (Array.isArray(sec?.items)) pool.push(...sec.items);
+        }
+      }
+    }
+  } catch (_) {}
+
+  if (pool.length === 0) return [];
+
+  const validPool = pool.filter((item) => item && item.id && item.title);
+  const deduped = filterAndDeduplicateAnimes(validPool.map((item) => (item.__mapped ? item : mapAnime(item))));
+  return quickFilterLocalAnime(cleanQ, deduped, 8);
 }
 
 export function getPerfSettings() {
@@ -1172,7 +1254,7 @@ export const mapAnime = (item: any): Anime => {
   const banner = rawBanner && !isInvalidImage(rawBanner) ? rawBanner : poster;
 
   const id = String(item.id);
-  const title = cleanFrontendText(item.titleEnglish || item.titles?.english || item.title || item.titles?.romaji || item.japaneseTitle || item.titles?.native || '') || 'Unknown Title';
+  const title = cleanFrontendText(item.englishTitle || item.titleEnglish || item.titles?.english || item.title || item.titles?.romaji || item.japaneseTitle || item.titles?.native || '') || 'Unknown Title';
   const englishTitle = cleanFrontendText(item.englishTitle || item.titleEnglish || item.titles?.english || '') || undefined;
   const japaneseTitle = cleanFrontendText(item.japaneseTitle || item.nativeTitle || item.title_japanese || item.titles?.native || '') || undefined;
   const romajiTitle = cleanFrontendText(item.romajiTitle || item.titles?.romaji || '') || undefined;
@@ -1234,7 +1316,7 @@ export const mapAnime = (item: any): Anime => {
           anilistId: x.anilistId ?? x.al_id,
           mal_id: x.mal_id ?? x.malId,
           malId: x.malId ?? x.mal_id,
-          title: cleanFrontendText(x.titleEnglish || x.titles?.english || x.title || x.titles?.romaji || x.japaneseTitle || x.titles?.native || '') || 'Anime',
+          title: cleanFrontendText(x.englishTitle || x.titleEnglish || x.titles?.english || x.title || x.titles?.romaji || x.japaneseTitle || x.titles?.native || '') || 'Anime',
           englishTitle: cleanFrontendText(x.englishTitle || x.titleEnglish || x.titles?.english || '') || undefined,
           romajiTitle: cleanFrontendText(x.romajiTitle || x.titles?.romaji || '') || undefined,
           japaneseTitle: cleanFrontendText(x.japaneseTitle || x.nativeTitle || x.titles?.native || '') || undefined,
@@ -2416,20 +2498,8 @@ export const api = {
         if (filters.year) params.set('year', String(filters.year));
         if (filters.sort) params.set('sort', filters.sort);
 
-        const [dirRes, avSearchRes, renimeSearchRes] = await Promise.all([
-          safeFetchWithTimeout(`/api/anivault/directory?${params.toString()}`, 9500),
-          dirQuery && dirQuery.length >= 2
-            ? safeFetchWithTimeout(`/api/anivault/search?q=${encodeURIComponent(dirQuery)}&limit=${ITEMS_PER_PAGE}&page=${page}`, 8500)
-            : Promise.resolve(null),
-          reqLanguage === 'DUB' || (dirQuery && dirQuery.length >= 2)
-            ? safeFetchWithTimeout(
-                dirQuery && dirQuery.length >= 2
-                  ? `/api/renime/search?q=${encodeURIComponent(dirQuery)}`
-                  : `/api/renime/category/language/hindi?provider=animesalt&page=${page}`,
-                7500
-              )
-            : Promise.resolve(null),
-        ]);
+        // Single fast directory/search request on keyword searches (server /api/anivault/directory already runs AniVault + Zanix + MAL + ReNime merged)
+        const dirRes = await safeFetchWithTimeout(`/api/anivault/directory?${params.toString()}`, 6500);
 
         if (filters.signal?.aborted) {
           return { data: [], total: 0, pages: 1, page };
@@ -2437,7 +2507,6 @@ export const api = {
 
         let dirItems: any[] = [];
         let pageInfo: any = null;
-        let avPageInfo: any = null;
 
         if (dirRes && dirRes.ok) {
           const dirJson = await dirRes.json().catch(() => null);
@@ -2447,107 +2516,42 @@ export const api = {
           pageInfo = dirJson?.pageInfo || null;
         }
 
-        if (avSearchRes && avSearchRes.ok) {
-          const avJson = await avSearchRes.json().catch(() => null);
-          if (Array.isArray(avJson?.data)) {
-            const mappedAv = avJson.data.map(mapAnime).filter((it) => {
-              if (!searchType) return true;
-              const reqT = searchType.toUpperCase();
-              const fmt = String(it.format || it.type || '').toUpperCase();
-              if (reqT === 'MOVIE') return fmt === 'MOVIE';
-              if (reqT === 'TV') return fmt === 'TV' || fmt === 'SERIES';
-              if (['TV_SHORT', 'OVA', 'ONA', 'SPECIAL', 'MUSIC'].includes(reqT)) return fmt === reqT;
-              return true;
-            });
-            // Additive merge: keep directory hits first if present, add any unique multi-API search hits without overwriting
-            dirItems = dirItems.length > 0 ? [...dirItems, ...mappedAv] : mappedAv;
-          }
-          avPageInfo = avJson?.pageInfo || null;
-        }
-
-        if (renimeSearchRes && renimeSearchRes.ok) {
-          const rnJson = await renimeSearchRes.json().catch(() => null);
-          const rnItemsRaw = Array.isArray(rnJson?.data?.items)
-            ? rnJson.data.items
-            : Array.isArray(rnJson?.items)
-            ? rnJson.items
-            : [];
-          const mappedRn = rnItemsRaw
-            .filter((x: any) => x && x.id && x.title)
-            .map((x: any) => {
-              const langs: string[] = Array.isArray(x.languages)
-                ? x.languages.map((l: any) => String(l || '').toLowerCase()).filter(Boolean)
-                : [];
-              const hasHindiLang = langs.some((l) => l.includes('hindi'));
-              const hasEngLang = langs.some((l) => l.includes('eng') || l.includes('dub'));
-              const hasAnyDub = langs.some((l) => l !== 'japanese' && l !== 'sub');
-              return mapAnime({
-                ...x,
-                id: String(x.id),
-                poster: x.poster || x.image || '',
-                subAvailable: x.subAvailable !== undefined ? x.subAvailable : true,
-                dubAvailable: langs.length > 0 ? hasAnyDub : (reqLanguage === 'DUB' ? true : undefined),
-                hindiAvailable: langs.length > 0 ? hasHindiLang : false,
-                language: langs.length > 1 ? 'Multi-Audio' : (hasHindiLang ? 'Hindi' : hasEngLang ? 'Eng Dub' : undefined),
-                provider: 'renime',
-                renimeProvider: x.provider || 'animesalt',
-              });
-            })
-            .filter((it: any) => {
-              if (dirQuery && !renimeItemMatchesQuery(it, dirQuery)) {
-                return false;
-              }
-              if (!searchType) return true;
-              const reqT = searchType.toUpperCase();
-              const fmt = String(it.format || it.type || '').toUpperCase();
-              if (reqT === 'MOVIE') return fmt === 'MOVIE';
-              if (reqT === 'TV') return fmt === 'TV' || fmt === 'SERIES';
-              if (['TV_SHORT', 'OVA', 'ONA', 'SPECIAL', 'MUSIC'].includes(reqT)) return fmt === reqT;
-              return true;
-            });
-          if (mappedRn.length > 0) {
-            dirItems = reqLanguage === 'DUB' ? [...mappedRn, ...dirItems] : [...dirItems, ...mappedRn];
-          }
-        }
-
-        const effectivePageInfo = pageInfo || avPageInfo;
-
-        if (dirItems.length > 0 || (effectivePageInfo && page > 1)) {
+        if (dirItems.length > 0 || (pageInfo && page > 1)) {
           let mergedPageItems = dirItems;
           if (page === 1) {
-            const matchedCustom = fuzzySearchAnime(dirQuery, customResults, {
-              type: searchType,
-              status: filters.status,
-              season: filters.season,
-              year: filters.year,
-              genre: activeGenre || undefined,
-            });
-            const matchedCatalog = fuzzySearchAnime(dirQuery, COMPREHENSIVE_ANIME_CATALOG.map(mapAnime), {
-              type: searchType,
-              status: filters.status,
-              season: filters.season,
-              year: filters.year,
-              genre: activeGenre || undefined,
-            });
-            // Keep canonical API ordering & relevance first; allow custom DB entries + enrich existing canonical cards with catalog track metadata without injecting unmatched empty-poster stubs
-            const dirBaseKeys = new Set(dirItems.map((d) => getCanonicalAnimeKey(d, false)).filter(Boolean));
-            const enrichOnlyCatalog = matchedCatalog.filter((c) => dirBaseKeys.has(getCanonicalAnimeKey(c, false)));
-            mergedPageItems = filterAndDeduplicateAnimes([...dirItems, ...matchedCustom, ...enrichOnlyCatalog]);
+            const matchedCustom = customResults.length > 0
+              ? fuzzySearchAnime(dirQuery, customResults, {
+                  type: searchType,
+                  status: filters.status,
+                  season: filters.season,
+                  year: filters.year,
+                  genre: activeGenre || undefined,
+                })
+              : [];
+            mergedPageItems = filterAndDeduplicateAnimes([...dirItems, ...matchedCustom]);
           } else {
             mergedPageItems = filterAndDeduplicateAnimes(dirItems);
           }
 
+          if (dirQuery && dirQuery.length >= 2) {
+            mergedPageItems = fuzzySearchAnime(dirQuery, mergedPageItems, {
+              type: searchType,
+              status: filters.status,
+              season: filters.season,
+              year: filters.year,
+              genre: activeGenre || undefined,
+            });
+          }
+
           const serverTotal = Math.max(
-            Number(effectivePageInfo?.total || 0),
-            Number(avPageInfo?.total || 0),
+            Number(pageInfo?.total || 0),
             mergedPageItems.length
           );
           const rawLast = Math.max(
-            Number(effectivePageInfo?.lastPage || 1),
-            Number(avPageInfo?.lastPage || 1),
+            Number(pageInfo?.lastPage || 1),
             Math.ceil(serverTotal / ITEMS_PER_PAGE)
           );
-          const hasNext = Boolean(effectivePageInfo?.hasNextPage || avPageInfo?.hasNextPage);
+          const hasNext = Boolean(pageInfo?.hasNextPage);
           const computedPages = Math.max(1, rawLast, hasNext ? page + 1 : page);
 
           return {
@@ -2624,7 +2628,13 @@ export const api = {
     const cleanQ = (query || '').trim();
     if (cleanQ.length < 2) return [];
 
-    const fetchWithAbort = async (url: string, timeoutMs = 4500) => {
+    const cacheKey = cleanQ.toLowerCase();
+    const cachedHit = suggestionsResponseCache.get(cacheKey);
+    if (cachedHit && Date.now() - cachedHit.ts < 180000) {
+      return cachedHit.items;
+    }
+
+    const fetchWithAbort = async (url: string, timeoutMs = 2600) => {
       const ctrl = new AbortController();
       const onOuter = () => ctrl.abort();
       if (signal) {
@@ -2642,10 +2652,9 @@ export const api = {
       }
     };
 
-    const [customMap, avRes, emRes] = await Promise.all([
-      withTimeout(getCustomAnimes().catch(() => ({})), 600, {}),
-      fetchWithAbort(`/api/anivault/search?q=${encodeURIComponent(cleanQ)}&limit=12`, 4500),
-      fetchWithAbort(`/api/emnex/search?q=${encodeURIComponent(cleanQ)}&page=1`, 3500),
+    const [customMap, avRes] = await Promise.all([
+      withTimeout(getCustomAnimes().catch(() => ({})), 220, {}),
+      fetchWithAbort(`/api/anivault/search?q=${encodeURIComponent(cleanQ)}&limit=14&quick=1`, 2600),
     ]);
 
     if (signal?.aborted) return [];
@@ -2654,40 +2663,41 @@ export const api = {
       .filter((a: any) => a && a.visibility !== 'draft')
       .map(mapAnime);
 
-    let avSuggestions: any[] = [];
-    let sdkSuggestions: any[] = [];
+    let liveSuggestions: any[] = [];
     try {
       if (avRes && avRes.ok) {
         const avJson = await avRes.json().catch(() => null);
         if (Array.isArray(avJson?.data)) {
-          avSuggestions = avJson.data.map(mapAnime);
-        }
-      }
-      if (emRes && emRes.ok) {
-        const json = await emRes.json().catch(() => null);
-        if (Array.isArray(json?.data)) {
-          sdkSuggestions = json.data.map(mapAnime);
+          liveSuggestions = avJson.data.map(mapAnime);
         }
       }
     } catch (_) {}
 
-    const liveSuggestions = [...avSuggestions, ...sdkSuggestions];
-    const liveBaseKeys = new Set(liveSuggestions.map((d) => getCanonicalAnimeKey(d, false)).filter(Boolean));
-    const catalogExtras = liveSuggestions.length > 0
-      ? COMPREHENSIVE_ANIME_CATALOG.map(mapAnime).filter((c) => liveBaseKeys.has(getCanonicalAnimeKey(c, false)))
-      : COMPREHENSIVE_ANIME_CATALOG.map(mapAnime);
-
+    const liveValid = liveSuggestions.filter((item) => item && item.id && item.title);
     const pool = filterAndDeduplicateAnimes([
-      ...liveSuggestions,
+      ...liveValid,
       ...customResults,
-      ...catalogExtras,
     ]);
 
-    const fuzzyMatches = fuzzySearchAnime(cleanQ, pool);
-    return fuzzyMatches.slice(0, 10).map((s: any) => {
-      const resolvedPoster = sanitizePosterUrl(s.poster, s.title, s.anilistId || s.id);
-      return resolvedPoster && !s.poster ? { ...s, poster: resolvedPoster } : s;
-    });
+    const rankedMatches = quickFilterLocalAnime(cleanQ, pool, 12);
+    const fuzzyFallback = rankedMatches.length > 0 ? rankedMatches : fuzzySearchAnime(cleanQ, pool).slice(0, 12);
+
+    const finalItems = fuzzyFallback
+      .slice(0, 10)
+      .map((s: any) => {
+        const resolvedPoster = sanitizePosterUrl(s.poster, s.title, s.anilistId || s.id);
+        return resolvedPoster && !s.poster ? { ...s, poster: resolvedPoster } : s;
+      });
+
+    if (finalItems.length > 0) {
+      if (suggestionsResponseCache.size > 150) {
+        const oldestKey = suggestionsResponseCache.keys().next().value;
+        if (oldestKey) suggestionsResponseCache.delete(oldestKey);
+      }
+      suggestionsResponseCache.set(cacheKey, { items: finalItems, ts: Date.now() });
+    }
+
+    return finalItems;
   },
   animeInfo: async (id: string, hints?: Partial<CanonicalAnimePayload>) => {
     const targetId = String(id || '').trim();
@@ -2924,19 +2934,48 @@ export const api = {
 
     let targetId = String(id || '').trim();
     const lockedHints = hints ? buildCanonicalAnimePayload({ ...parentAnime, ...hints, id: targetId }, targetId) : buildCanonicalAnimePayload(parentAnime, targetId);
-    const cacheKey = `episodes_av_${targetId}_${lockedHints.anilistId || ''}_${lockedHints.malId || ''}`;
+    const seasonNumRaw = Number(hints?.seasonNumber ?? lockedHints?.seasonNumber);
+    const seasonNum = Number.isFinite(seasonNumRaw) && seasonNumRaw >= 1 && seasonNumRaw <= 50 ? Math.trunc(seasonNumRaw) : undefined;
+    if (seasonNum && lockedHints) {
+      lockedHints.seasonNumber = seasonNum;
+    }
+    const cacheKey = `episodes_av_${targetId}_${lockedHints.anilistId || ''}_${lockedHints.malId || ''}_s${seasonNum || 'all'}`;
     const cached = apiCache.get(cacheKey);
 
     const fetcher = async () => {
       let episodesResult: any[] = [];
 
-      // 1. Check custom Firebase episodes first (preserves Admin custom uploads & YT playlists)
+      // 1. Check custom Firebase episodes first (preserves Admin custom uploads, multi-season uploads & YT playlists)
       try {
-        const episodesRef = ref(db, `episodes/${targetId}`);
-        const snap = await withTimeout(get(episodesRef), 2500, null);
-        if (snap && snap.exists && snap.exists()) {
-          const epsObj = snap.val();
-          episodesResult = Object.values(epsObj).filter(Boolean);
+        if (seasonNum) {
+          const seasonRef = ref(db, `episodes/${targetId}/seasons/${seasonNum}`);
+          const sSnap = await withTimeout(get(seasonRef), 2000, null);
+          if (sSnap && sSnap.exists && sSnap.exists()) {
+            const sObj = sSnap.val();
+            episodesResult = Object.values(sObj || {}).filter((v: any) => v && typeof v === 'object').map((v: any) => ({ ...v, seasonNumber: seasonNum }));
+          }
+        }
+        if (episodesResult.length === 0) {
+          const episodesRef = ref(db, `episodes/${targetId}`);
+          const snap = await withTimeout(get(episodesRef), 2500, null);
+          if (snap && snap.exists && snap.exists()) {
+            const epsObj = snap.val();
+            const flat = Object.entries(epsObj || {})
+              .filter(([k, v]) => k !== 'seasons' && v && typeof v === 'object')
+              .map(([, v]) => v as any);
+            if (flat.length > 0) {
+              if (seasonNum) {
+                const taggedForSeason = flat.filter((e: any) => Number(e.seasonNumber) === seasonNum);
+                if (taggedForSeason.length > 0) {
+                  episodesResult = taggedForSeason;
+                } else if (seasonNum === 1 && !flat.some((e: any) => e.seasonNumber && Number(e.seasonNumber) > 1)) {
+                  episodesResult = flat;
+                }
+              } else {
+                episodesResult = flat;
+              }
+            }
+          }
         }
       } catch (e) {
         console.error("Firebase custom episodes fetch failed:", e);
@@ -2960,27 +2999,36 @@ export const api = {
         }
       }
 
-      // 3. Fallback to ReNime Episodes (/api/renime/episodes/:id/1) when provider=renime or non-numeric slug
+      // 3. Fallback to ReNime Episodes (/api/renime/episodes/:id/:season) when provider=renime or non-numeric slug
       if (episodesResult.length === 0 && (lockedHints?.provider === 'renime' || !/^\d+$/.test(targetId))) {
         const providersToTry = lockedHints?.renimeProvider
           ? [lockedHints.renimeProvider, lockedHints.renimeProvider === 'animesalt' ? 'watchanimeworld' : 'animesalt']
           : ['animesalt', 'watchanimeworld'];
+        const targetRenimeSeason = seasonNum || 1;
         for (const renimeProv of providersToTry) {
           try {
-            const rnEpRes = await fetch(`/api/renime/episodes/${encodeURIComponent(targetId)}/1?provider=${encodeURIComponent(renimeProv)}`);
+            const rnEpRes = await fetch(`/api/renime/episodes/${encodeURIComponent(targetId)}/${targetRenimeSeason}?provider=${encodeURIComponent(renimeProv)}`);
             if (rnEpRes.ok) {
               const rnJson = await rnEpRes.json();
               const eps = Array.isArray(rnJson?.data?.episodes)
                 ? rnJson.data.episodes
                 : (Array.isArray(rnJson?.data) ? rnJson.data : []);
               if (eps.length > 0) {
-                episodesResult = eps.map((ep: any, idx: number) => ({
-                  id: ep.id || `${targetId}-ep-${idx + 1}`,
-                  number: Number(ep.episode || ep.episodeNumber || ep.number || idx + 1) || (idx + 1),
-                  episodeNumber: Number(ep.episode || ep.episodeNumber || ep.number || idx + 1) || (idx + 1),
-                  title: ep.title || `Episode ${idx + 1}`,
-                  thumbnail: ep.image || ep.thumbnail || '',
-                }));
+                episodesResult = eps.map((ep: any, idx: number) => {
+                  const provEp = Number(ep.episode || ep.episodeNumber || ep.number || idx + 1) || (idx + 1);
+                  const relNum = idx + 1;
+                  return {
+                    id: ep.id || `${targetId}-s${targetRenimeSeason}-ep-${relNum}`,
+                    providerEpisodeId: ep.id,
+                    seasonNumber: targetRenimeSeason,
+                    seasonEpisodeNumber: relNum,
+                    number: relNum,
+                    episodeNumber: provEp,
+                    providerEpisodeNumber: provEp,
+                    title: ep.title || `Episode ${relNum}`,
+                    thumbnail: ep.image || ep.thumbnail || '',
+                  };
+                });
                 break;
               }
             }
@@ -3014,9 +3062,18 @@ export const api = {
                         (lockedHints?.format && String(lockedHints.format).toLowerCase().includes('movie')) ||
                         animeObj?.categories?.movies === true;
         const totalEp = isMovie ? 1 : Number(animeObj?.episodes || animeObj?.episodesCount || matched?.episodes || 12);
+        const targetSNum = seasonNum || 1;
         const eps = [];
         for (let i = 1; i <= Math.min(totalEp, 200); i++) {
-          eps.push({ id: `${targetId}-ep-${i}`, number: i, title: isMovie ? 'Full Movie' : `Episode ${i}`, isMovie });
+          eps.push({
+            id: `${targetId}-s${targetSNum}-ep-${i}`,
+            seasonNumber: targetSNum,
+            seasonEpisodeNumber: i,
+            number: i,
+            episodeNumber: i,
+            title: isMovie ? 'Full Movie' : `Episode ${i}`,
+            isMovie,
+          });
         }
         episodesResult = eps;
       }

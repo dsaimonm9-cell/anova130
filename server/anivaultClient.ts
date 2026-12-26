@@ -36,6 +36,7 @@ import {
   renimeGetInfo,
   renimeGetEpisodes,
   renimeGetCategory,
+  renimeGetVerifiedSeasonStructure,
 } from './renimeClient.ts';
 import {
   fetchAniVaultApiJson,
@@ -55,7 +56,10 @@ import crypto from 'crypto';
 import {
   deriveCanonicalSeasonNumber,
   extractSeasonFromTitle,
+  isCrossoverOrSpinoffNoiseTitle,
+  isSeparateMainlineAnimeSeries,
   recordAmbiguousMatchForReview,
+  sharesAnimeFranchiseAffinity,
   upsertCanonicalIdentity,
   verifyResolvedEpisodeIdentity,
 } from './core/canonicalIdentity.ts';
@@ -212,46 +216,62 @@ function normalizeAnivexaMapPayload(rawBody: any, alId: number): any | null {
   const raw = rawBody.mappings && typeof rawBody.mappings === 'object' ? rawBody.mappings : rawBody;
   if (!raw || typeof raw !== 'object') return null;
 
+  const baseTitlePool = [raw.title, raw.englishTitle, raw.romajiTitle, raw.nativeTitle]
+    .filter((t): t is string => typeof t === 'string' && t.trim().length >= 2);
+
   const rawRelations: any[] = Array.isArray(raw.relations) ? raw.relations : [];
   const rawFranchise: any[] = Array.isArray(raw.franchise) ? raw.franchise : [];
 
   const normRelations: any[] = [];
   const seenIds = new Set<number>();
+  const IGNORED_FRANCHISE_RELATIONS = new Set(['CHARACTER', 'ALTERNATIVE', 'SUMMARY', 'COMPILATION', 'CONTAINS', 'ADAPTATION', 'OTHER', 'SOURCE']);
+
+  const isAcceptableFranchiseCandidate = (item: any): boolean => {
+    const fType = String(item.type || '').trim().toUpperCase();
+    const fFmt = String(item.format || item.mediaFormat || '').trim().toUpperCase();
+    if (
+      (fType && fType !== 'ANIME') ||
+      fFmt === 'MANGA' ||
+      fFmt === 'NOVEL' ||
+      fFmt === 'LIGHT_NOVEL' ||
+      fFmt === 'ONE_SHOT' ||
+      fFmt === 'PV' ||
+      fFmt === 'CM' ||
+      fFmt === 'MUSIC'
+    ) {
+      return false;
+    }
+    const candTitles = [item.title, item.englishTitle, item.romajiTitle, item.nativeTitle].filter(Boolean);
+    if (candTitles.some((t) => isCrossoverOrSpinoffNoiseTitle(t))) {
+      return false;
+    }
+    if (baseTitlePool.length > 0 && candTitles.length > 0 && !sharesAnimeFranchiseAffinity(baseTitlePool, candTitles)) {
+      return false;
+    }
+    return true;
+  };
 
   for (const item of rawRelations) {
     if (!item || typeof item !== 'object') continue;
     const itemAlId = Number(item.anilistId ?? item.al_id ?? item.id) || 0;
     if (itemAlId === alId) continue;
+    const rel = String(item.relationType || item.relation || '').trim().toUpperCase();
+    if (rel && IGNORED_FRANCHISE_RELATIONS.has(rel)) continue;
+    if (!isAcceptableFranchiseCandidate(item)) continue;
     if (itemAlId > 0) seenIds.add(itemAlId);
     normRelations.push(item);
   }
 
   for (const f of rawFranchise) {
     if (!f || typeof f !== 'object') continue;
-    const fType = String(f.type || '').trim().toUpperCase();
+    const rawRel = String(f.relationType || f.relation || '').trim().toUpperCase();
+    if (!rawRel || IGNORED_FRANCHISE_RELATIONS.has(rawRel)) continue;
+    if (!isAcceptableFranchiseCandidate(f)) continue;
+
     const fFmt = String(f.format || f.mediaFormat || '').trim().toUpperCase();
-    if (
-      (fType && fType !== 'ANIME') ||
-      fFmt === 'MANGA' ||
-      fFmt === 'NOVEL' ||
-      fFmt === 'LIGHT_NOVEL' ||
-      fFmt === 'ONE_SHOT'
-    ) {
-      continue;
-    }
     const fAlId = Number(f.anilistId ?? f.al_id ?? f.id) || 0;
     if (!fAlId || fAlId === alId || seenIds.has(fAlId)) continue;
     seenIds.add(fAlId);
-
-    const rawRel = String(f.relationType || f.relation || '').trim().toUpperCase();
-    let derivedRel = rawRel;
-    if (!rawRel || rawRel === 'ADAPTATION' || rawRel === 'OTHER') {
-      if (fFmt === 'MOVIE' || fFmt === 'SPECIAL' || fFmt === 'OVA' || fFmt === 'MUSIC') {
-        derivedRel = 'SIDE_STORY';
-      } else {
-        derivedRel = fAlId < alId ? 'PREQUEL' : 'SEQUEL';
-      }
-    }
 
     normRelations.push({
       id: fAlId,
@@ -268,8 +288,8 @@ function normalizeAnivexaMapPayload(rawBody: any, alId: number): any | null {
       episodes: f.episodes ?? undefined,
       seasonYear: f.seasonYear ?? f.year ?? undefined,
       year: f.year ?? f.seasonYear ?? undefined,
-      relation: derivedRel,
-      relationType: derivedRel,
+      relation: rawRel,
+      relationType: rawRel,
     });
   }
 
@@ -672,9 +692,15 @@ async function enrichMissingPostersFromMal(items: any[]): Promise<any[]> {
 }
 
 function mapAniListMediaToCard(m: any) {
-  if (!m || !m.id) return null;
-  const alId = Number(m.id);
+  if (!m) return null;
+  const alId =
+    (m.id && Number(m.id) > 0 ? Number(m.id) : undefined) ||
+    extractAniListIdFromImageUrl(m.coverImage?.extraLarge || m.coverImage?.large) ||
+    extractAniListIdFromImageUrl(m.bannerImage) ||
+    undefined;
   const malId = m.idMal ? Number(m.idMal) : undefined;
+  const canonicalId = alId || malId;
+  if (!canonicalId) return null;
   const posterCandidates = collectPosterCandidates({
     anilist: [m.coverImage?.extraLarge, m.coverImage?.large, m.coverImage?.medium],
   });
@@ -686,7 +712,7 @@ function mapAniListMediaToCard(m: any) {
   const synonymsList = Array.isArray(m.synonyms)
     ? m.synonyms.map((s: any) => sanitizeTitleText(String(s || ''))).filter((s: string) => s && !isPlaceholderTitleHint(s))
     : [];
-  const title = engTitle || romajiTitle || japaneseTitle || `Anime #${alId}`;
+  const title = engTitle || romajiTitle || japaneseTitle || `Anime #${canonicalId}`;
   const alternateTitles = Array.from(
     new Set([title, engTitle, romajiTitle, japaneseTitle, ...synonymsList].filter((s) => s && !isPlaceholderTitleHint(s)))
   );
@@ -696,7 +722,7 @@ function mapAniListMediaToCard(m: any) {
   const unavailableSubByStatus = m.status === 'NOT_YET_RELEASED' || m.format === 'MUSIC';
 
   upsertCanonicalIdentity({
-    anilistId: alId,
+    anilistId: alId || null,
     malId: malId || null,
     title,
     englishTitle: engTitle || null,
@@ -707,11 +733,11 @@ function mapAniListMediaToCard(m: any) {
     year: yearVal || null,
     episodeCount: m.episodes || null,
     providerKey: 'anivault:anilist',
-    providerItemId: String(alId),
+    providerItemId: String(canonicalId),
   });
 
   return {
-    id: String(alId),
+    id: String(canonicalId),
     al_id: alId,
     anilistId: alId,
     mal_id: malId,
@@ -1157,10 +1183,151 @@ async function fetchRenimeSearchItems(q: string): Promise<any[]> {
   }
 }
 
+const SEARCH_FRANCHISE_ALIASES: Array<{ queryTerms: string[]; titleHints: string[] }> = [
+  { queryTerms: ['demon', 'demon slayer', 'demonslayer'], titleHints: ['kimetsu no yaiba', 'demon slayer'] },
+  { queryTerms: ['attack on', 'attack on titan', 'aot'], titleHints: ['shingeki no kyojin', 'attack on titan'] },
+  { queryTerms: ['my hero', 'my hero academia', 'bnha', 'mha'], titleHints: ['boku no hero academia', 'my hero academia'] },
+  { queryTerms: ['jujutsu', 'jjk'], titleHints: ['jujutsu kaisen'] },
+  { queryTerms: ['solo leveling', 'sololeveling'], titleHints: ['ore dake level up', 'solo leveling'] },
+  { queryTerms: ['frieren'], titleHints: ['sousou no frieren', 'frieren'] },
+  { queryTerms: ['hells paradise', "hell's paradise"], titleHints: ['jigokuraku', 'hells paradise'] },
+  { queryTerms: ['fullmetal', 'fmab', 'fma'], titleHints: ['hagane no renkinjutsushi', 'fullmetal alchemist'] },
+  { queryTerms: ['slime', 'reincarnated as a slime'], titleHints: ['tensei shitara slime', 'that time i got reincarnated as a slime'] },
+];
+
+function normalizeSearchPhrase(input?: string | null): string {
+  return String(input || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeRegExpSearch(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function scoreSearchCardRelevance(card: any, query: string): number {
+  const qClean = normalizeSearchPhrase(query);
+  if (!qClean) return 0;
+  const qCompact = qClean.replace(/\s+/g, '');
+
+  const rawCandidates = [
+    card?.englishTitle,
+    card?.title,
+    card?.romajiTitle,
+    card?.japaneseTitle,
+    ...(Array.isArray(card?.alternateTitles) ? card.alternateTitles : []),
+    ...(Array.isArray(card?.synonyms) ? card.synonyms : []),
+  ].filter((t): t is string => typeof t === 'string' && t.trim().length > 0);
+
+  let bestTextScore = 0;
+  const wordRegex = qClean.length >= 2 ? new RegExp(`(?:^|\\s)${escapeRegExpSearch(qClean)}(?:$|\\s)`, 'i') : null;
+  const wordPrefixRegex = qClean.length >= 2 ? new RegExp(`(?:^|\\s)${escapeRegExpSearch(qClean)}`, 'i') : null;
+
+  for (let i = 0; i < rawCandidates.length; i++) {
+    const tClean = normalizeSearchPhrase(rawCandidates[i]);
+    if (!tClean) continue;
+    const tCompact = tClean.replace(/\s+/g, '');
+    const primaryBonus = i <= 1 ? 15 : 0;
+
+    if (tClean === qClean || tCompact === qCompact) {
+      bestTextScore = Math.max(bestTextScore, 1000 + primaryBonus);
+    } else if (tClean.startsWith(`${qClean} `)) {
+      bestTextScore = Math.max(bestTextScore, 910 + primaryBonus);
+    } else if (tClean.startsWith(qClean) || (qCompact.length >= 3 && tCompact.startsWith(qCompact))) {
+      bestTextScore = Math.max(bestTextScore, 830 + primaryBonus);
+    } else if (wordRegex && wordRegex.test(tClean)) {
+      bestTextScore = Math.max(bestTextScore, 740 + primaryBonus);
+    } else if (wordPrefixRegex && wordPrefixRegex.test(tClean)) {
+      bestTextScore = Math.max(bestTextScore, 670 + primaryBonus);
+    } else if (qClean.length >= 3 && (tClean.includes(qClean) || tCompact.includes(qCompact))) {
+      bestTextScore = Math.max(bestTextScore, 560 + primaryBonus);
+    }
+  }
+
+  // Multi-word query: require every meaningful token (>=2 chars) to appear across candidate titles
+  if (bestTextScore === 0) {
+    const qTokens = qClean.split(' ').filter((w) => w.length >= 2);
+    if (qTokens.length >= 2) {
+      const combined = rawCandidates.map(normalizeSearchPhrase).join(' ');
+      if (qTokens.every((t) => combined.includes(t))) {
+        bestTextScore = 620;
+      }
+    }
+  }
+
+  // Controlled franchise alias lookup (e.g. "demon" -> "kimetsu no yaiba")
+  if (bestTextScore === 0 && qClean.length >= 3) {
+    const combinedTitles = rawCandidates.map(normalizeSearchPhrase);
+    for (const entry of SEARCH_FRANCHISE_ALIASES) {
+      const queryMatches = entry.queryTerms.some((term) => term === qClean || term.startsWith(qClean) || qClean.includes(term));
+      if (!queryMatches) continue;
+      const titleMatches = combinedTitles.some((tc) => entry.titleHints.some((hint) => tc.includes(hint)));
+      if (titleMatches) {
+        bestTextScore = 640;
+        break;
+      }
+    }
+  }
+
+  if (bestTextScore === 0) return 0;
+
+  let qualityBoost = 0;
+  if (isValidPosterUrl(card?.poster)) qualityBoost += 60;
+  if (card?.englishTitle || /^[a-z0-9\s:'"!?.,\-–—&/()+]+$/i.test(String(card?.title || ''))) qualityBoost += 30;
+  if (card?.dubAvailable === true) qualityBoost += 22;
+  else if (card?.subAvailable === true) qualityBoost += 10;
+  const fmt = String(card?.format || card?.type || 'TV').toUpperCase();
+  if (fmt === 'TV' || fmt === 'MOVIE') qualityBoost += 18;
+  const epCount = Number(card?.episodes || 0);
+  if (Number.isFinite(epCount) && epCount >= 12) qualityBoost += 12;
+  const ratingVal = parseFloat(String(card?.rating || '0'));
+  if (Number.isFinite(ratingVal) && ratingVal > 0) qualityBoost += Math.min(24, ratingVal * 2.5);
+
+  return bestTextScore + qualityBoost;
+}
+
+const inFlightSearchMap = new Map<string, Promise<{
+  items: any[];
+  pageInfo: { total: number; currentPage: number; lastPage: number; hasNextPage: boolean; perPage: number };
+}>>();
+
+function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, timeoutMs);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
+
 export async function aniVaultSearchPaged(
   q: string,
   limit: number = 25,
-  page: number = 1
+  page: number = 1,
+  options: { quick?: boolean } = {}
 ): Promise<{
   items: any[];
   pageInfo: { total: number; currentPage: number; lastPage: number; hasNextPage: boolean; perPage: number };
@@ -1168,6 +1335,7 @@ export async function aniVaultSearchPaged(
   const clean = (q || '').trim();
   const safeLimit = Math.min(50, Math.max(1, limit));
   const safePage = Math.max(1, page);
+  const quick = Boolean(options.quick);
   if (!clean) {
     return {
       items: [],
@@ -1175,231 +1343,347 @@ export async function aniVaultSearchPaged(
     };
   }
 
-  const cacheKey = `av_search_paged_v3:${clean.toLowerCase()}:${safeLimit}:${safePage}`;
+  const cacheKey = `av_search_paged_v4:${clean.toLowerCase()}:${safeLimit}:${safePage}:${quick ? 'q' : 'f'}`;
   const cached = getCache<{
     items: any[];
     pageInfo: { total: number; currentPage: number; lastPage: number; hasNextPage: boolean; perPage: number };
   }>(cacheKey);
   if (cached) return cached;
 
-  const isFirstPage = safePage === 1;
-  const [rwRes, malRes, renimeItems] = await Promise.all([
-    aniVaultFetchJson<any>(
-      `/api/search?q=${encodeURIComponent(clean)}&limit=${safeLimit}&page=${safePage}`,
-      { ttlSec: 300, timeoutMs: 7000 }
-    ),
-    isFirstPage
-      ? aniVaultFetchJson<any>(
-          `/api/mal/search?q=${encodeURIComponent(clean)}&limit=${safeLimit}`,
-          { ttlSec: 300, timeoutMs: 5500 }
-        )
-      : Promise.resolve({ ok: false, status: 0, data: null }),
-    isFirstPage ? fetchRenimeSearchItems(clean) : Promise.resolve([]),
-  ]);
+  const existingInFlight = inFlightSearchMap.get(cacheKey);
+  if (existingInFlight) return existingInFlight;
 
-  const rawPageInfo = rwRes.data?.pageInfo || rwRes.data?.pagination || {};
+  const runner = (async () => {
+    const isFirstPage = safePage === 1;
+    const [rwRes, malRes, renimeItems, zanixRes] = await Promise.all([
+      aniVaultFetchJson<any>(
+        `/api/search?q=${encodeURIComponent(clean)}&limit=${safeLimit}&page=${safePage}`,
+        { ttlSec: 300, timeoutMs: quick ? 2000 : 4200 }
+      ),
+      isFirstPage
+        ? aniVaultFetchJson<any>(
+            `/api/mal/search?q=${encodeURIComponent(clean)}&limit=${Math.min(20, safeLimit)}`,
+            { ttlSec: 300, timeoutMs: quick ? 1500 : 2800 }
+          )
+        : Promise.resolve({ ok: false, status: 0, data: null }),
+      isFirstPage
+        ? raceWithTimeout(fetchRenimeSearchItems(clean), quick ? 1300 : 2600, [] as any[])
+        : Promise.resolve([] as any[]),
+      safePage <= 3
+        ? raceWithTimeout(
+            zanixSearch(clean, safePage).catch(() => ({ ok: false, results: [] as any[] })),
+            quick ? 1600 : 2800,
+            { ok: false, results: [] as any[] }
+          )
+        : Promise.resolve({ ok: false, results: [] as any[] }),
+    ]);
 
-  const mapRawSearchCard = (r: any, srcLabel: string) => {
-    const alId = r.id && /^\d+$/.test(String(r.id)) ? Number(r.id) : (r.anilistId && /^\d+$/.test(String(r.anilistId)) ? Number(r.anilistId) : undefined);
-    const malId = r.malId && /^\d+$/.test(String(r.malId)) ? Number(r.malId) : (r.mal_id && /^\d+$/.test(String(r.mal_id)) ? Number(r.mal_id) : undefined);
-    const rawTitle = sanitizeTitleText(r.title || r.name || '');
-    if ((!alId && !malId && !r.id) || !rawTitle || isPlaceholderTitleHint(rawTitle)) return null;
-    const posterCandidates = collectPosterCandidates({
-      anilist: [r.coverImage?.extraLarge, r.coverImage?.large, r.coverImage?.medium, typeof r.coverImage === 'string' ? r.coverImage : ''],
-      mal: [r.malImage, r.main_picture?.large, r.main_picture?.medium, r.images?.jpg?.large_image_url, r.images?.jpg?.image_url],
-      primary: [r.poster, r.image, r.images?.poster],
-      provider: [r.thumbnail, r.thumb, r.img, r.picture],
-    });
-    const poster = posterCandidates[0] || '';
-    const banner = isValidPosterUrl(r.bannerImage)
-      ? r.bannerImage.trim()
-      : isValidPosterUrl(r.banner)
-      ? r.banner.trim()
-      : poster;
-    const yr = r.year || r.seasonYear || r.season_year || r.startDate?.year || undefined;
-    return {
-      id: String(alId || malId || r.id || ''),
-      al_id: alId,
-      anilistId: alId,
-      mal_id: malId,
-      malId,
-      title: rawTitle,
-      englishTitle: sanitizeTitleText(r.englishTitle || r.titleEnglish || '') || undefined,
-      romajiTitle: sanitizeTitleText(r.romajiTitle || r.romaji || '') || undefined,
-      japaneseTitle: sanitizeTitleText(r.japaneseTitle || r.nativeTitle || r.titleJapanese || '') || undefined,
-      poster,
-      banner,
-      posterCandidates,
-      description: sanitizeSynopsisText(r.description || ''),
-      genres: Array.isArray(r.genres) ? r.genres : [],
-      rating: r.rating || undefined,
-      episodes: r.episodes || undefined,
-      status: r.status || undefined,
-      format: r.format || 'TV',
-      type: String(r.format || r.type || '').toUpperCase() === 'MOVIE' ? 'Movie' : (r.format || r.type || 'TV'),
-      year: yr ? Number(yr) || undefined : undefined,
-      season_year: yr ? Number(yr) || undefined : undefined,
-      released: yr ? String(yr) : '',
-      subAvailable: typeof r.subAvailable === 'boolean' ? r.subAvailable : undefined,
-      dubAvailable: typeof r.dubAvailable === 'boolean' ? r.dubAvailable : undefined,
-      source: srcLabel,
-    };
-  };
+    const rawPageInfo = rwRes.data?.pageInfo || rwRes.data?.pagination || {};
 
-  const rwRawList = Array.isArray(rwRes.data?.results)
-    ? rwRes.data.results
-    : Array.isArray(rwRes.data?.data)
-    ? rwRes.data.data
-    : [];
-  const rwCards: any[] = rwRes.ok
-    ? rwRawList.map((r: any) => mapRawSearchCard(r, 'anivault')).filter(Boolean)
-    : [];
-
-  const malCards: any[] = [];
-  if (malRes.ok && Array.isArray(malRes.data?.data)) {
-    for (const m of malRes.data.data) {
-      const mTitle = sanitizeTitleText(m?.title || '');
-      if (!m?.malId || !mTitle || isPlaceholderTitleHint(mTitle)) continue;
-      const malCandidates = collectPosterCandidates({
-        mal: [m.image, m.main_picture?.large, m.main_picture?.medium],
+    const mapRawSearchCard = (r: any, srcLabel: string) => {
+      const alId = r.id && /^\d+$/.test(String(r.id)) ? Number(r.id) : (r.anilistId && /^\d+$/.test(String(r.anilistId)) ? Number(r.anilistId) : undefined);
+      const malId = r.malId && /^\d+$/.test(String(r.malId)) ? Number(r.malId) : (r.mal_id && /^\d+$/.test(String(r.mal_id)) ? Number(r.mal_id) : undefined);
+      const rawTitle = sanitizeTitleText(r.englishTitle || r.titleEnglish || r.title || r.name || '');
+      if ((!alId && !malId && !r.id) || !rawTitle || isPlaceholderTitleHint(rawTitle)) return null;
+      const posterCandidates = collectPosterCandidates({
+        anilist: [r.coverImage?.extraLarge, r.coverImage?.large, r.coverImage?.medium, typeof r.coverImage === 'string' ? r.coverImage : ''],
+        mal: [r.malImage, r.main_picture?.large, r.main_picture?.medium, r.images?.jpg?.large_image_url, r.images?.jpg?.image_url],
+        primary: [r.poster, r.image, r.images?.poster],
+        provider: [r.thumbnail, r.thumb, r.img, r.picture],
       });
-      malCards.push({
-        id: String(m.malId),
-        mal_id: Number(m.malId),
-        malId: Number(m.malId),
-        title: mTitle,
-        englishTitle: sanitizeTitleText(m.titleEnglish || '') || undefined,
-        japaneseTitle: sanitizeTitleText(m.titleJapanese || '') || undefined,
-        poster: malCandidates[0] || '',
-        banner: malCandidates[0] || '',
-        posterCandidates: malCandidates,
-        episodes: m.episodes || undefined,
-        rating: m.score ? String(m.score) : undefined,
-        type: m.type || 'TV',
-        format: m.type || 'TV',
-        subAvailable: undefined,
-        dubAvailable: undefined,
-        source: 'anivault-mal',
-      });
-    }
-  }
-
-  // Format + season safe canonical merge across API 1 (AniVault + MAL) and API 3 (ReNime)
-  const merged: any[] = [];
-  const byAl = new Map<number, number>();
-  const byMal = new Map<number, number>();
-  const byTitleKey = new Map<string, number>();
-
-  const normTitleKey = (t?: string, fmt?: string) => {
-    const cleanT = sanitizeTitleText(t || '');
-    const season = extractSeasonFromTitle(cleanT);
-    const normFmt = normalizeAnimeFormat(fmt) || 'TV';
-    const core = cleanT
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .normalize('NFKC')
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]/gu, '');
-    return core ? `${normFmt}:s${season}:${core}` : '';
-  };
-
-  const upsertCard = (card: any) => {
-    if (!card) return;
-    const al = card.al_id || card.anilistId;
-    const mal = card.mal_id || card.malId;
-    const tKey = normTitleKey(card.title, card.format || card.type);
-
-    let existingIdx = -1;
-    if (al && byAl.has(Number(al))) existingIdx = byAl.get(Number(al))!;
-    else if (mal && byMal.has(Number(mal))) existingIdx = byMal.get(Number(mal))!;
-    else if (tKey && byTitleKey.has(tKey)) existingIdx = byTitleKey.get(tKey)!;
-
-    if (existingIdx !== -1) {
-      const prev = merged[existingIdx];
-      const mergedCandidates = collectPosterCandidates({
-        anilist: [
-          ...(prev.source === 'anivault' && prev.al_id ? [prev.poster] : []),
-          ...(card.source === 'anivault' && card.al_id ? [card.poster] : []),
-        ],
-        mal: [
-          ...(prev.source === 'anivault-mal' ? [prev.poster] : []),
-          ...(card.source === 'anivault-mal' ? [card.poster] : []),
-        ],
-        primary: [
-          prev.poster,
-          card.poster,
-          ...(Array.isArray(prev.posterCandidates) ? prev.posterCandidates : []),
-          ...(Array.isArray(card.posterCandidates) ? card.posterCandidates : []),
-        ],
-      });
-      const bestPoster = mergedCandidates[0] || '';
-      merged[existingIdx] = {
-        ...prev,
-        al_id: prev.al_id || card.al_id,
-        anilistId: prev.anilistId || card.anilistId,
-        mal_id: prev.mal_id || card.mal_id,
-        malId: prev.malId || card.malId,
-        englishTitle: prev.englishTitle || card.englishTitle,
-        romajiTitle: prev.romajiTitle || card.romajiTitle,
-        japaneseTitle: prev.japaneseTitle || card.japaneseTitle,
-        poster: bestPoster,
-        banner: isValidPosterUrl(prev.banner) ? prev.banner : (isValidPosterUrl(card.banner) ? card.banner : bestPoster),
-        posterCandidates: mergedCandidates,
-        description: prev.description || card.description,
-        genres: prev.genres?.length ? prev.genres : (card.genres || []),
-        rating: prev.rating || card.rating,
-        episodes: prev.episodes || card.episodes,
-        status: prev.status || card.status,
-        format: prev.format || card.format,
-        type: prev.type || card.type,
-        year: prev.year || card.year,
-        season_year: prev.season_year || card.season_year,
-        released: prev.released || card.released,
-        subAvailable: prev.subAvailable ?? card.subAvailable,
-        dubAvailable: prev.dubAvailable ?? card.dubAvailable,
-        hindiAvailable: prev.hindiAvailable ?? card.hindiAvailable,
+      const poster = posterCandidates[0] || '';
+      const banner = isValidPosterUrl(r.bannerImage)
+        ? r.bannerImage.trim()
+        : isValidPosterUrl(r.banner)
+        ? r.banner.trim()
+        : poster;
+      const yr = r.year || r.seasonYear || r.season_year || r.startDate?.year || undefined;
+      return {
+        id: String(alId || malId || r.id || ''),
+        al_id: alId,
+        anilistId: alId,
+        mal_id: malId,
+        malId,
+        title: rawTitle,
+        englishTitle: sanitizeTitleText(r.englishTitle || r.titleEnglish || '') || undefined,
+        romajiTitle: sanitizeTitleText(r.romajiTitle || r.romaji || '') || undefined,
+        japaneseTitle: sanitizeTitleText(r.japaneseTitle || r.nativeTitle || r.titleJapanese || '') || undefined,
+        poster,
+        banner,
+        posterCandidates,
+        description: sanitizeSynopsisText(r.description || ''),
+        genres: Array.isArray(r.genres) ? r.genres : [],
+        rating: r.rating || undefined,
+        episodes: r.episodes || undefined,
+        status: r.status || undefined,
+        format: r.format || 'TV',
+        type: String(r.format || r.type || '').toUpperCase() === 'MOVIE' ? 'Movie' : (r.format || r.type || 'TV'),
+        year: yr ? Number(yr) || undefined : undefined,
+        season_year: yr ? Number(yr) || undefined : undefined,
+        released: yr ? String(yr) : '',
+        subAvailable: typeof r.subAvailable === 'boolean' ? r.subAvailable : undefined,
+        dubAvailable: typeof r.dubAvailable === 'boolean' ? r.dubAvailable : undefined,
+        source: srcLabel,
       };
-      return;
+    };
+
+    const rwRawList = Array.isArray(rwRes.data?.results)
+      ? rwRes.data.results
+      : Array.isArray(rwRes.data?.data)
+      ? rwRes.data.data
+      : [];
+    const rwCards: any[] = rwRes.ok
+      ? rwRawList.map((r: any) => mapRawSearchCard(r, 'anivault')).filter(Boolean)
+      : [];
+
+    const malCards: any[] = [];
+    if (malRes.ok && Array.isArray(malRes.data?.data)) {
+      for (const m of malRes.data.data) {
+        const mTitle = sanitizeTitleText(m?.titleEnglish || m?.title || '');
+        if (!m?.malId || !mTitle || isPlaceholderTitleHint(mTitle)) continue;
+        const malCandidates = collectPosterCandidates({
+          mal: [m.image, m.main_picture?.large, m.main_picture?.medium],
+        });
+        malCards.push({
+          id: String(m.malId),
+          mal_id: Number(m.malId),
+          malId: Number(m.malId),
+          title: mTitle,
+          englishTitle: sanitizeTitleText(m.titleEnglish || '') || undefined,
+          romajiTitle: sanitizeTitleText(m.title || '') || undefined,
+          japaneseTitle: sanitizeTitleText(m.titleJapanese || '') || undefined,
+          poster: malCandidates[0] || '',
+          banner: malCandidates[0] || '',
+          posterCandidates: malCandidates,
+          episodes: m.episodes || undefined,
+          rating: m.score ? String(m.score) : undefined,
+          type: m.type || 'TV',
+          format: m.type || 'TV',
+          subAvailable: undefined,
+          dubAvailable: undefined,
+          source: 'anivault-mal',
+        });
+      }
     }
 
-    const idx = merged.length;
-    merged.push(card);
-    if (al) byAl.set(Number(al), idx);
-    if (mal) byMal.set(Number(mal), idx);
-    if (tKey) byTitleKey.set(tKey, idx);
-  };
+    const zanixCards: any[] = [];
+    if (zanixRes?.ok && Array.isArray(zanixRes.results)) {
+      for (const z of zanixRes.results) {
+        if (!z || !z.id || !z.title || isPlaceholderTitleHint(z.title)) continue;
+        const alId = z.anilistId && Number(z.anilistId) > 0 ? Number(z.anilistId) : undefined;
+        const malId = z.malId && Number(z.malId) > 0 ? Number(z.malId) : undefined;
+        const zTitle = sanitizeTitleText(z.title);
+        const zCandidates = collectPosterCandidates({ primary: [z.poster] });
+        const subCount = typeof z.subCount === 'number' && z.subCount > 0 ? z.subCount : undefined;
+        const dubCount = typeof z.dubCount === 'number' && z.dubCount > 0 ? z.dubCount : undefined;
+        const subAvail = typeof z.subAvailable === 'boolean' ? z.subAvailable : Boolean(subCount && subCount > 0);
+        const dubAvail = typeof z.dubAvailable === 'boolean' ? z.dubAvailable : Boolean(dubCount && dubCount > 0);
+        zanixCards.push({
+          id: alId ? String(alId) : `zanix-${z.id}`,
+          al_id: alId,
+          anilistId: alId,
+          mal_id: malId,
+          malId,
+          title: zTitle,
+          englishTitle: zTitle,
+          japaneseTitle: sanitizeTitleText(z.japaneseTitle || '') || undefined,
+          poster: zCandidates[0] || '',
+          banner: zCandidates[0] || '',
+          posterCandidates: zCandidates,
+          episodes: z.totalEpisodes || subCount || dubCount || undefined,
+          rating: z.rating || undefined,
+          format: z.format || 'TV',
+          type: String(z.format || 'TV').toUpperCase() === 'MOVIE' ? 'Movie' : (z.format || 'TV'),
+          year: z.year || undefined,
+          season_year: z.year || undefined,
+          released: z.year ? String(z.year) : '',
+          subAvailable: subAvail,
+          dubAvailable: dubAvail,
+          subCount,
+          dubCount,
+          provider: 'zanix',
+          zanixId: z.id,
+          zanixSlug: z.slug,
+          source: 'zanix',
+        });
+      }
+    }
 
-  rwCards.forEach(upsertCard);
-  malCards.forEach(upsertCard);
-  renimeItems.forEach(upsertCard);
+    // Format + season safe canonical merge across AniVault, Zanix, MAL, and ReNime
+    const merged: any[] = [];
+    const byAl = new Map<number, number>();
+    const byMal = new Map<number, number>();
+    const byTitleKey = new Map<string, number>();
 
-  // Enrich any items still missing a valid poster using canonical MAL ID via API 1
-  await enrichMissingPostersFromMal(merged);
+    const normTitleKey = (t?: string, fmt?: string) => {
+      const cleanT = sanitizeTitleText(t || '');
+      const season = extractSeasonFromTitle(cleanT);
+      const normFmt = normalizeAnimeFormat(fmt) || 'TV';
+      const core = cleanT
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]/gu, '');
+      return core ? `${normFmt}:s${season}:${core}` : '';
+    };
 
-  const total = Math.max(Number(rawPageInfo.total) || 0, merged.length);
-  const lastPage = Math.max(
-    safePage,
-    Number(rawPageInfo.lastPage) || 1,
-    Math.ceil(total / safeLimit) || 1
-  );
-  const hasNextPage = Boolean(rawPageInfo.hasNextPage) || safePage < lastPage;
+    const findAliasMatchIdx = (card: any): number => {
+      const normFmt = normalizeAnimeFormat(card.format || card.type) || 'TV';
+      const cSeason = extractSeasonFromTitle(card.title || '');
+      const cCore = normalizeSearchPhrase(card.title || '').replace(/\s+/g, '');
+      if (cCore === 'kimetsunoyaiba' && normFmt === 'TV' && cSeason <= 1) {
+        return byTitleKey.get('TV:s1:demonslayerkimetsunoyaiba') ?? -1;
+      }
+      if (cCore === 'kimetsunoyaibamoviemugenresshahen' && normFmt === 'MOVIE') {
+        return byTitleKey.get('MOVIE:s1:demonslayerkimetsunoyaibathemoviemugentrain') ?? -1;
+      }
+      return -1;
+    };
 
-  const payload = {
-    items: merged,
-    pageInfo: {
-      total,
-      currentPage: Number(rawPageInfo.currentPage) || safePage,
-      lastPage: hasNextPage ? Math.max(lastPage, safePage + 1) : lastPage,
-      hasNextPage,
-      perPage: safeLimit,
-    },
-  };
-  if (merged.length > 0) setCache(cacheKey, payload, 180);
-  return payload;
+    const upsertCard = (card: any) => {
+      if (!card) return;
+      const al = card.al_id || card.anilistId;
+      const mal = card.mal_id || card.malId;
+      const tKey = normTitleKey(card.title, card.format || card.type);
+      const engKey = card.englishTitle && card.englishTitle !== card.title
+        ? normTitleKey(card.englishTitle, card.format || card.type)
+        : '';
+
+      let existingIdx = -1;
+      if (al && byAl.has(Number(al))) existingIdx = byAl.get(Number(al))!;
+      else if (mal && byMal.has(Number(mal))) existingIdx = byMal.get(Number(mal))!;
+      else if (tKey && byTitleKey.has(tKey)) existingIdx = byTitleKey.get(tKey)!;
+      else if (engKey && byTitleKey.has(engKey)) existingIdx = byTitleKey.get(engKey)!;
+      else existingIdx = findAliasMatchIdx(card);
+
+      if (existingIdx !== -1) {
+        const prev = merged[existingIdx];
+        const mergedCandidates = collectPosterCandidates({
+          anilist: [
+            ...(prev.source === 'anivault' && prev.al_id ? [prev.poster] : []),
+            ...(card.source === 'anivault' && card.al_id ? [card.poster] : []),
+          ],
+          mal: [
+            ...(prev.source === 'anivault-mal' ? [prev.poster] : []),
+            ...(card.source === 'anivault-mal' ? [card.poster] : []),
+          ],
+          primary: [
+            prev.poster,
+            card.poster,
+            ...(Array.isArray(prev.posterCandidates) ? prev.posterCandidates : []),
+            ...(Array.isArray(card.posterCandidates) ? card.posterCandidates : []),
+          ],
+        });
+        const bestPoster = mergedCandidates[0] || '';
+        const preferredEng = prev.englishTitle || card.englishTitle;
+        const resolvedId = prev.anilistId
+          ? String(prev.anilistId)
+          : card.anilistId
+          ? String(card.anilistId)
+          : prev.id;
+        merged[existingIdx] = {
+          ...prev,
+          id: resolvedId,
+          al_id: prev.al_id || card.al_id,
+          anilistId: prev.anilistId || card.anilistId,
+          mal_id: prev.mal_id || card.mal_id,
+          malId: prev.malId || card.malId,
+          title: preferredEng || prev.title,
+          englishTitle: preferredEng,
+          romajiTitle: prev.romajiTitle || card.romajiTitle,
+          japaneseTitle: prev.japaneseTitle || card.japaneseTitle,
+          poster: bestPoster,
+          banner: isValidPosterUrl(prev.banner) ? prev.banner : (isValidPosterUrl(card.banner) ? card.banner : bestPoster),
+          posterCandidates: mergedCandidates,
+          description: prev.description || card.description,
+          genres: prev.genres?.length ? prev.genres : (card.genres || []),
+          rating: prev.rating || card.rating,
+          episodes: prev.episodes || card.episodes,
+          status: prev.status || card.status,
+          format: prev.format || card.format,
+          type: prev.type || card.type,
+          year: prev.year || card.year,
+          season_year: prev.season_year || card.season_year,
+          released: prev.released || card.released,
+          subAvailable: prev.subAvailable ?? card.subAvailable,
+          dubAvailable: prev.dubAvailable ?? card.dubAvailable,
+          subCount: prev.subCount ?? card.subCount,
+          dubCount: prev.dubCount ?? card.dubCount,
+          hindiAvailable: prev.hindiAvailable ?? card.hindiAvailable,
+          zanixId: prev.zanixId || card.zanixId,
+          zanixSlug: prev.zanixSlug || card.zanixSlug,
+          provider: prev.provider || card.provider,
+        };
+        if (card.anilistId && !byAl.has(Number(card.anilistId))) byAl.set(Number(card.anilistId), existingIdx);
+        if (card.malId && !byMal.has(Number(card.malId))) byMal.set(Number(card.malId), existingIdx);
+        return;
+      }
+
+      const idx = merged.length;
+      merged.push(card);
+      if (al) byAl.set(Number(al), idx);
+      if (mal) byMal.set(Number(mal), idx);
+      if (tKey) byTitleKey.set(tKey, idx);
+      if (engKey) byTitleKey.set(engKey, idx);
+    };
+
+    // Upsert AniVault + Zanix first (rich English titles + posters), then ReNime, then MAL Romaji enrichment
+    rwCards.forEach(upsertCard);
+    zanixCards.forEach(upsertCard);
+    renimeItems.forEach(upsertCard);
+    malCards.forEach(upsertCard);
+
+    // Filter & rank strictly by search relevance so unrelated upstream matches never pollute top results
+    const scored = merged.map((card) => ({
+      card,
+      score: scoreSearchCardRelevance(card, clean),
+    }));
+    const hasRelevantMatches = scored.some((x) => x.score > 0);
+    const orderedItems = (hasRelevantMatches && clean.length >= 2
+      ? scored.filter((x) => x.score > 0)
+      : scored
+    )
+      .sort((a, b) => b.score - a.score)
+      .map((x) => x.card);
+
+    if (!quick) {
+      // Bounded fast enrichment only when a top visible result has a MAL ID and no poster
+      await raceWithTimeout(enrichMissingPostersFromMal(orderedItems.slice(0, 4)), 900, orderedItems);
+    }
+
+    const total = Math.max(Number(rawPageInfo.total) || 0, orderedItems.length);
+    const lastPage = Math.max(
+      safePage,
+      Number(rawPageInfo.lastPage) || 1,
+      Math.ceil(total / safeLimit) || 1
+    );
+    const hasNextPage = Boolean(rawPageInfo.hasNextPage) || safePage < lastPage;
+
+    const payload = {
+      items: orderedItems,
+      pageInfo: {
+        total,
+        currentPage: Number(rawPageInfo.currentPage) || safePage,
+        lastPage: hasNextPage ? Math.max(lastPage, safePage + 1) : lastPage,
+        hasNextPage,
+        perPage: safeLimit,
+      },
+    };
+    if (orderedItems.length > 0) setCache(cacheKey, payload, 240);
+    return payload;
+  })();
+
+  inFlightSearchMap.set(cacheKey, runner);
+  try {
+    return await runner;
+  } finally {
+    inFlightSearchMap.delete(cacheKey);
+  }
 }
 
-export async function aniVaultSearch(q: string, limit: number = 20, page: number = 1) {
-  const res = await aniVaultSearchPaged(q, limit, page);
+export async function aniVaultSearch(q: string, limit: number = 20, page: number = 1, options: { quick?: boolean } = {}) {
+  const res = await aniVaultSearchPaged(q, limit, page, options);
   return res.items;
 }
 
@@ -1967,7 +2251,7 @@ function normalizeHomeMatchTitle(title?: string | null): string {
 }
 
 export async function aniVaultGetHome() {
-  const cached = getCache<any>('anivault_home_payload_v5');
+  const cached = getCache<any>('anivault_home_payload_v6');
   if (cached) return cached;
 
   const renimeFetchWithTimeout = async (provider: string) => {
@@ -2130,7 +2414,7 @@ export async function aniVaultGetHome() {
     topAiring: { all: topAiringAll, dub: topAiringDub },
   };
   if (trending.length > 0 || latestEpisode.length > 0) {
-    setCache('anivault_home_payload_v5', payload, 600);
+    setCache('anivault_home_payload_v6', payload, 600);
   }
   return payload;
 }
@@ -2183,12 +2467,23 @@ export async function aniVaultGetAnimeSeasons(
   const baseTitle = resolved?.title || resolved?.romajiTitle || safeTitleHint;
   if (!baseTitle) return [];
 
-  // Derive franchise stem(s) (strip trailing Season/Part/Arc subtitles) and discover related entries from API 1 + API 2
-  const parentStems = deriveParentFranchiseStems([
-    baseTitle,
-    resolved?.romajiTitle,
-    ...(Array.isArray(resolved?.aliases) ? resolved.aliases : []),
-  ]);
+  const baseTitlesBundle = Array.from(
+    new Set(
+      [
+        baseTitle,
+        safeTitleHint || '',
+        resolved?.romajiTitle || '',
+        resolved?.japaneseTitle || '',
+        ...(Array.isArray(resolved?.aliases) ? resolved.aliases : []),
+      ]
+        .map((t) => String(t || '').trim())
+        .filter((t) => t && !isPlaceholderTitleHint(t))
+    )
+  );
+  const resolvedIsMovie = normalizeAnimeFormat(explicitIds?.format || resolved?.format) === 'MOVIE';
+
+  // Derive franchise stem(s) (strip trailing Season/Part/Arc subtitles) and discover related entries from API 1 + API 2 + ReNime/WAW
+  const parentStems = deriveParentFranchiseStems(baseTitlesBundle);
   const basicStem = baseTitle
     .replace(/\b(?:season\s*\d+|part\s*\d+|\d+(?:st|nd|rd|th)\s+season|final\s+season|the\s+movie)\b.*$/i, '')
     .replace(/[:\-–]+\s*$/, '')
@@ -2202,28 +2497,67 @@ export async function aniVaultGetAnimeSeasons(
     )
   ).slice(0, 2);
 
-  const [searchLists, mapRes] = await Promise.all([
+  const hubLookupTitles = Array.from(
+    new Set([
+      baseTitle,
+      resolved?.romajiTitle || '',
+      ...parentStems,
+      ...baseTitlesBundle,
+    ].filter((t) => t && !isPlaceholderTitleHint(t)))
+  );
+
+  const [searchLists, mapRes, hubStruct] = await Promise.all([
     Promise.all(searchQueries.map((q) => aniVaultSearch(q, 18, 1).catch(() => []))),
     resolved?.anilistId ? fetchAnivexaMapData(resolved.anilistId) : Promise.resolve(null),
+    resolvedIsMovie
+      ? Promise.resolve(null)
+      : renimeGetVerifiedSeasonStructure({
+          titles: hubLookupTitles,
+          anilistId: resolved?.anilistId,
+          malId: resolved?.malId,
+          isMovie: false,
+        }).catch(() => null),
   ]);
 
   const flatSearchRes = searchLists.flat();
   const searchByAlId = new Map<number, any>();
+  const searchByMalId = new Map<number, any>();
   for (const sItem of flatSearchRes) {
-    const sAl = Number(sItem?.anilistId || sItem?.al_id || sItem?.id);
+    const sAl = Number(sItem?.anilistId || sItem?.al_id || (!sItem?.malId && sItem?.source !== 'anivault-mal' ? sItem?.id : 0));
     if (Number.isFinite(sAl) && sAl > 0 && !searchByAlId.has(sAl)) {
       searchByAlId.set(sAl, sItem);
+    }
+    const sMal = Number(sItem?.malId || sItem?.mal_id);
+    if (Number.isFinite(sMal) && sMal > 0 && !searchByMalId.has(sMal)) {
+      searchByMalId.set(sMal, sItem);
     }
   }
 
   const stemNorms = searchQueries.map((q) => normalizeHomeMatchTitle(q)).filter(Boolean);
   const directRelations: any[] = Array.isArray(mapRes?.relations) ? mapRes.relations : [];
   const normPromotionalSeason = (title?: string | null) =>
+    isCrossoverOrSpinoffNoiseTitle(title) ||
     /\b(?:recaps?|pv|promotional|commercial|cm|trailer|teaser|preview|x\s+mlb|manner\s+eizou|picture\s+drama)\b/i.test(String(title || ''));
+
+  const DISALLOWED_RELATIONS = new Set([
+    'CHARACTER',
+    'ALTERNATIVE',
+    'SUMMARY',
+    'COMPILATION',
+    'CONTAINS',
+    'ADAPTATION',
+    'OTHER',
+    'SOURCE',
+  ]);
+  const DISALLOWED_FORMATS = new Set(['MANGA', 'NOVEL', 'LIGHT_NOVEL', 'ONE_SHOT', 'PV', 'CM', 'MUSIC']);
 
   const searchCandidates = flatSearchRes.filter((item: any) => {
     const titleStr = item?.title || item?.romajiTitle;
     if (normPromotionalSeason(titleStr)) return false;
+    const fmt = String(item?.format || item?.type || '').toUpperCase();
+    if (DISALLOWED_FORMATS.has(fmt)) return false;
+    const candTitles = [titleStr, item?.englishTitle, item?.romajiTitle].filter(Boolean);
+    if (!sharesAnimeFranchiseAffinity(baseTitlesBundle, candTitles)) return false;
     const normCand = normalizeHomeMatchTitle(titleStr);
     const sameId =
       (resolved?.anilistId && Number(item.anilistId || item.al_id) === resolved.anilistId) ||
@@ -2234,9 +2568,18 @@ export async function aniVaultGetAnimeSeasons(
 
   const currentAlNum = resolved?.anilistId || (/^\d+$/.test(String(rawId)) ? Number(rawId) : 0);
   const mergedByKey = new Map<string, any>();
+  const seenAlIds = new Set<number>();
+  const seenMalIds = new Set<number>();
+  const seenNormTitles = new Set<string>();
 
   for (const item of [...directRelations, ...searchCandidates]) {
     if (!item || typeof item !== 'object') continue;
+    const rawRel = String(item.relation || item.relationType || '').trim().toUpperCase();
+    if (rawRel && DISALLOWED_RELATIONS.has(rawRel)) continue;
+
+    const rawFmt = String(item.format || item.type || '').trim().toUpperCase();
+    if (DISALLOWED_FORMATS.has(rawFmt)) continue;
+
     const rawMalId = Number(item.malId || item.mal_id) || 0;
     const isMalOnlyCard =
       item.source === 'anivault-mal' ||
@@ -2244,57 +2587,92 @@ export async function aniVaultGetAnimeSeasons(
     const itemAlId = isMalOnlyCard
       ? 0
       : Number(item.anilistId || item.al_id || (/^\d+$/.test(String(item.id || '')) ? item.id : 0)) || 0;
-    const itemMalId = rawMalId;
+    const searchMatch = (itemAlId ? searchByAlId.get(itemAlId) : undefined) || (rawMalId ? searchByMalId.get(rawMalId) : undefined);
+    const finalAlId = itemAlId || Number(searchMatch?.anilistId || searchMatch?.al_id) || 0;
+    const finalMalId = rawMalId || Number(searchMatch?.malId || searchMatch?.mal_id) || 0;
+
     if (
-      (resolved?.anilistId && itemAlId === resolved.anilistId) ||
-      (resolved?.malId && itemMalId === resolved.malId)
+      (resolved?.anilistId && finalAlId === resolved.anilistId) ||
+      (resolved?.malId && finalMalId === resolved.malId)
     ) {
       continue;
     }
-    const key = String(itemAlId || itemMalId || item.id || '').trim();
+
+    const candTitle = sanitizeTitleText(
+      searchMatch?.englishTitle ||
+        item.englishTitle ||
+        item.titleEnglish ||
+        searchMatch?.title ||
+        item.title ||
+        item.romajiTitle ||
+        ''
+    );
+    if (!candTitle || normPromotionalSeason(candTitle)) continue;
+
+    const candTitlesPool = [candTitle, item.englishTitle, item.romajiTitle, item.nativeTitle].filter(Boolean);
+    const isDirectSeqOrPreq = rawRel === 'SEQUEL' || rawRel === 'PREQUEL' || rawRel === 'PARENT';
+    const hasArcOrSeasonSubtitle = /\b(?:arc|season|part|cour|hen|tv|final)\b/i.test(candTitle);
+    if (!sharesAnimeFranchiseAffinity(baseTitlesBundle, candTitlesPool) && !(isDirectSeqOrPreq && hasArcOrSeasonSubtitle)) continue;
+
+    // Cross-ID/title deduplication so MAL-only duplicates never double-appear beside AniList cards
+    const normTitleKey = normalizeHomeMatchTitle(candTitle);
+    if (finalAlId && seenAlIds.has(finalAlId)) continue;
+    if (!finalAlId && finalMalId && seenMalIds.has(finalMalId)) continue;
+    if (normTitleKey && seenNormTitles.has(normTitleKey)) continue;
+
+    const key = String(finalAlId || finalMalId || item.id || normTitleKey).trim();
     if (!key) continue;
-    const searchMatch = itemAlId ? searchByAlId.get(itemAlId) : undefined;
-    const prev = mergedByKey.get(key);
-    const fmt = String(item.format || searchMatch?.format || prev?.format || 'TV').toUpperCase();
+
+    const fmt = String(item.format || searchMatch?.format || 'TV').toUpperCase();
     const isNonSeries = fmt === 'MOVIE' || fmt === 'SPECIAL' || fmt === 'OVA' || fmt === 'MUSIC';
-    const rawRel = String(item.relation || item.relationType || prev?.relation || '').trim().toUpperCase();
     const inferredRel =
-      rawRel && rawRel !== 'ADAPTATION'
-        ? rawRel
-        : isNonSeries
+      rawRel ||
+      (isNonSeries
         ? 'SIDE_STORY'
-        : currentAlNum > 0 && itemAlId > 0
-        ? itemAlId < currentAlNum
+        : currentAlNum > 0 && finalAlId > 0
+        ? finalAlId < currentAlNum
           ? 'PREQUEL'
           : 'SEQUEL'
-        : 'SEQUEL';
+        : 'SEQUEL');
+
+    const epCountVal = Number(item.episodes || searchMatch?.episodes) || undefined;
+    const isSeparateSeries =
+      inferredRel === 'SPIN_OFF' ||
+      isSeparateMainlineAnimeSeries(baseTitlesBundle, candTitlesPool, {
+        baseEpisodes: Number(resolved?.episodeCount || mapRes?.episodes) || undefined,
+        candEpisodes: epCountVal,
+      });
+
+    if (finalAlId) seenAlIds.add(finalAlId);
+    if (finalMalId) seenMalIds.add(finalMalId);
+    if (normTitleKey) seenNormTitles.add(normTitleKey);
 
     mergedByKey.set(key, {
-      ...(prev || {}),
       ...item,
       id: key,
-      al_id: itemAlId || prev?.al_id || undefined,
-      anilistId: itemAlId || prev?.anilistId || undefined,
-      mal_id: itemMalId || searchMatch?.malId || prev?.mal_id || undefined,
-      malId: itemMalId || searchMatch?.malId || prev?.malId || undefined,
-      title: sanitizeTitleText(searchMatch?.title || item.title || prev?.title || '') || 'Related Entry',
-      poster: item.poster || searchMatch?.poster || prev?.poster || '',
-      banner: item.banner || item.poster || searchMatch?.banner || searchMatch?.poster || prev?.banner || '',
-      type: fmt === 'MOVIE' ? 'Movie' : (item.type || searchMatch?.type || prev?.type || 'TV'),
+      al_id: finalAlId || undefined,
+      anilistId: finalAlId || undefined,
+      mal_id: finalMalId || undefined,
+      malId: finalMalId || undefined,
+      title: candTitle || 'Related Entry',
+      poster: item.poster || searchMatch?.poster || '',
+      banner: item.banner || item.poster || searchMatch?.banner || searchMatch?.poster || '',
+      type: fmt === 'MOVIE' ? 'Movie' : (item.type || searchMatch?.type || 'TV'),
       format: fmt,
-      status: item.status || searchMatch?.status || prev?.status || undefined,
-      episodes: item.episodes || searchMatch?.episodes || prev?.episodes || undefined,
-      season_year: item.season_year || item.year || searchMatch?.season_year || searchMatch?.year || prev?.season_year || undefined,
-      year: item.year || item.season_year || searchMatch?.year || searchMatch?.season_year || prev?.year || undefined,
-      rating: item.rating || searchMatch?.rating || prev?.rating || undefined,
+      status: item.status || searchMatch?.status || undefined,
+      episodes: epCountVal,
+      season_year: item.season_year || item.year || searchMatch?.season_year || searchMatch?.year || undefined,
+      year: item.year || item.season_year || searchMatch?.year || searchMatch?.season_year || undefined,
+      rating: item.rating || searchMatch?.rating || undefined,
       relation: inferredRel,
       relationType: inferredRel,
+      ...(isSeparateSeries ? { isSeparateSeries: true } : {}),
       source: 'anivault',
     });
   }
 
   const combinedList = Array.from(mergedByKey.values());
-  // Enrich TV series entries that came only from /map franchise without posters, years, or episode counts
+  // Enrich TV series entries that came only from /map without posters, years, or episode counts
   const enrichTargets = combinedList
     .filter((entry) => {
       const f = String(entry.format || '').toUpperCase();
@@ -2335,9 +2713,12 @@ export async function aniVaultGetAnimeSeasons(
         if (!entry.status && (inf?.status || mRes?.status)) {
           entry.status = String(inf?.status || mRes?.status).toUpperCase();
         }
-        const betterTitle = sanitizeTitleText(mRes?.title || inf?.title || '');
+        const betterTitle = sanitizeTitleText(
+          mRes?.englishTitle || inf?.englishTitle || mRes?.title || inf?.title || ''
+        );
         if (betterTitle && !isPlaceholderTitleHint(betterTitle)) {
           entry.title = betterTitle;
+          entry.englishTitle = betterTitle;
         }
       })
     );
@@ -2351,7 +2732,7 @@ export async function aniVaultGetAnimeSeasons(
     return 3;
   };
 
-  return combinedList.sort((a, b) => {
+  combinedList.sort((a, b) => {
     const ra = relOrder(a);
     const rb = relOrder(b);
     if (ra !== rb) return ra - rb;
@@ -2360,6 +2741,182 @@ export async function aniVaultGetAnimeSeasons(
     if (ya && yb && ya !== yb) return ya - yb;
     return (Number(a.anilistId || a.malId) || 0) - (Number(b.anilistId || b.malId) || 0);
   });
+
+  // Append verified provider internal hub seasons (e.g. WAW Naruto S1..S5, Shippuden S1..S16, One Piece S1/S20, AoT S1..S4)
+  if (hubStruct && Array.isArray(hubStruct.seasons) && hubStruct.seasons.length > 0) {
+    const sameSeriesTvRelations = combinedList
+      .filter((e) => {
+        if (e.isSeparateSeries) return false;
+        const fmt = String(e.format || e.type || '').toUpperCase();
+        return fmt === 'TV' || fmt === 'ONA' || fmt === 'TV_SHORT';
+      });
+    const baseHubTargetId = String(resolved?.anilistId || resolved?.malId || rawId).trim();
+    const hubPoster = hubStruct.poster || '';
+
+    const hubEntries = hubStruct.seasons.map((hs) => {
+      // Attempt to align multi-cour AniList entries (like Attack on Titan S2/S3/S4) onto the matching hub season
+      const matchedRel =
+        hs.seasonNumber === 1
+          ? null
+          : sameSeriesTvRelations.find((r) => {
+              const rSeason = extractSeasonFromTitle(r.title || '');
+              return rSeason === hs.seasonNumber;
+            }) ||
+            (hs.seasonNumber === 4
+              ? sameSeriesTvRelations.find((r) => /\bfinal\s+season\b/i.test(String(r.title || '')) && !/\bpart\s*2\b/i.test(String(r.title || '')))
+              : undefined);
+
+      // Keep same hub targetId when season spans multiple AniList cours (e.g. AoT S3=22eps across 99147+104578, or S4=30eps across 110277+131681+146984)
+      const useSeparateAlTarget =
+        Boolean(matchedRel?.anilistId) &&
+        (!matchedRel?.episodes || Number(matchedRel.episodes) === hs.episodeCount) &&
+        hs.episodeStart <= 2;
+
+      const alIdForSeason = useSeparateAlTarget ? Number(matchedRel.anilistId) : (resolved?.anilistId || undefined);
+      const malIdForSeason = useSeparateAlTarget ? (Number(matchedRel.malId) || undefined) : (resolved?.malId || undefined);
+
+      return {
+        id: useSeparateAlTarget ? String(matchedRel.anilistId) : baseHubTargetId,
+        al_id: alIdForSeason,
+        anilistId: alIdForSeason,
+        mal_id: malIdForSeason,
+        malId: malIdForSeason,
+        title:
+          useSeparateAlTarget && matchedRel?.title
+            ? matchedRel.title
+            : hs.seasonNumber === 1
+            ? baseTitle
+            : `${baseTitle} — Season ${hs.seasonNumber}`,
+        poster: (useSeparateAlTarget ? matchedRel?.poster : '') || hubPoster || '',
+        banner: (useSeparateAlTarget ? matchedRel?.banner || matchedRel?.poster : '') || hubPoster || '',
+        type: 'TV',
+        format: 'TV',
+        episodes: hs.episodeCount,
+        seasonNumber: hs.seasonNumber,
+        episodeStart: hs.episodeStart,
+        episodeEnd: hs.episodeEnd,
+        isInternalSeasonHub: true,
+        provider: hubStruct.provider,
+        providerSlug: hubStruct.slug,
+        relation: 'SEASON',
+        relationType: 'SEASON',
+        source: 'renime-hub',
+      };
+    });
+
+    return [...hubEntries, ...combinedList];
+  }
+
+  return combinedList;
+}
+
+export async function enrichRecommendationsWithAniList(rawRecs: any[]): Promise<any[]> {
+  if (!Array.isArray(rawRecs) || rawRecs.length === 0) return [];
+  const slice = rawRecs.slice(0, 12);
+  const malIds = Array.from(
+    new Set(
+      slice
+        .map((r) => Number(r?.animeId || r?.malId || r?.mal_id || r?.id))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    )
+  );
+
+  const byMalId = new Map<number, any>();
+  const missingIds: number[] = [];
+  for (const mId of malIds) {
+    const cached = getCache<any>(`rec_al_meta_v2:${mId}`);
+    if (cached) byMalId.set(mId, cached);
+    else missingIds.push(mId);
+  }
+
+  if (missingIds.length > 0) {
+    await Promise.all(
+      missingIds.map(async (mId) => {
+        const [alRes, malRes] = await Promise.all([
+          aniVaultFetchJson<any>(`/api/anilist/anime?malId=${mId}`, { ttlSec: 3600, timeoutMs: 2600 }).catch(() => null),
+          aniVaultFetchJson<any>(`/api/anime?malId=${mId}`, { ttlSec: 3600, timeoutMs: 2600 }).catch(() => null),
+        ]);
+        const al = alRes?.ok ? alRes.data?.data || alRes.data : null;
+        const d = malRes?.ok ? malRes.data?.data || malRes.data : null;
+        const poster = collectPosterCandidates({
+          anilist: [al?.posterOriginal, al?.coverImage?.extraLarge, al?.coverImage?.large, al?.poster],
+          mal: [d?.poster],
+        })[0] || '';
+        const extractedAlId =
+          (al?.id && Number(al.id) > 0 ? Number(al.id) : undefined) ||
+          extractAniListIdFromImageUrl(poster) ||
+          undefined;
+        const engTitle = sanitizeTitleText(d?.titleEnglish || al?.title?.english || '');
+        const romajiTitle = sanitizeTitleText(d?.title || al?.title?.romaji || (typeof al?.title === 'string' ? al.title : '') || '');
+        const nativeTitle = sanitizeTitleText(d?.titleJapanese || al?.title?.native || '');
+        const banner = isValidPosterUrl(al?.coverOriginal || al?.cover)
+          ? String(al.coverOriginal || al.cover).trim()
+          : (isValidPosterUrl(d?.cover) ? String(d.cover).trim() : poster);
+        const yearMatch = String(d?.aired || d?.premiered || '').match(/\b((?:19|20)\d{2})\b/);
+        const meta = {
+          anilistId: extractedAlId,
+          malId: mId,
+          englishTitle: engTitle || undefined,
+          romajiTitle: romajiTitle || undefined,
+          japaneseTitle: nativeTitle || undefined,
+          poster,
+          banner,
+          format: String(d?.type || 'TV').toUpperCase(),
+          episodes: Number(d?.episodes) || undefined,
+          year: yearMatch ? Number(yearMatch[1]) : undefined,
+          rating: d?.score ? String(d.score) : undefined,
+        };
+        if (poster || engTitle || romajiTitle) {
+          setCache(`rec_al_meta_v2:${mId}`, meta, 3600);
+          byMalId.set(mId, meta);
+        }
+      })
+    );
+  }
+
+  return slice
+    .map((r: any) => {
+      const mId = Number(r?.animeId || r?.malId || r?.mal_id || r?.id) || 0;
+      const meta = mId > 0 ? byMalId.get(mId) : undefined;
+      const engTitle = sanitizeTitleText(meta?.englishTitle || r?.englishTitle || r?.titleEnglish || '');
+      const romajiTitle = sanitizeTitleText(meta?.romajiTitle || r?.romajiTitle || r?.title || '');
+      const nativeTitle = sanitizeTitleText(meta?.japaneseTitle || r?.japaneseTitle || '');
+      const title = engTitle || romajiTitle || nativeTitle || `Anime #${mId || r?.id || ''}`;
+      const poster =
+        collectPosterCandidates({
+          anilist: [meta?.poster],
+          mal: [r?.malImage],
+          primary: [!meta && mId === 0 ? (r?.image || r?.poster) : ''],
+        })[0] || '';
+      const banner = isValidPosterUrl(meta?.banner) ? String(meta.banner).trim() : poster;
+      const alId = Number(meta?.anilistId || r?.anilistId || r?.al_id) || undefined;
+      const canonicalId = String(alId || mId || r?.id || '').trim();
+      if (!canonicalId || !title) return null;
+      const fmt = String(meta?.format || r?.format || 'TV').toUpperCase();
+      const yearVal = Number(meta?.year || r?.year || r?.season_year) || undefined;
+      return {
+        id: canonicalId,
+        al_id: alId,
+        anilistId: alId,
+        mal_id: mId || undefined,
+        malId: mId || undefined,
+        title,
+        englishTitle: engTitle || undefined,
+        romajiTitle: romajiTitle || undefined,
+        japaneseTitle: nativeTitle || undefined,
+        poster,
+        banner,
+        posterCandidates: poster ? [poster] : undefined,
+        format: fmt,
+        type: fmt === 'MOVIE' ? 'Movie' : fmt,
+        episodes: Number(meta?.episodes || r?.episodes) || undefined,
+        year: yearVal,
+        season_year: yearVal,
+        rating: meta?.rating || undefined,
+        source: 'anivault',
+      };
+    })
+    .filter(Boolean);
 }
 
 export async function aniVaultGetAnimeDetails(
@@ -2448,29 +3005,24 @@ export async function aniVaultGetAnimeDetails(
   const displayTitle =
     (!isPlaceholderTitleHint(seasonMatch?.title?.english) ? seasonMatch.title.english : null) ||
     (!isPlaceholderTitleHint(d?.titleEnglish) ? d?.titleEnglish : null) ||
+    (!isPlaceholderTitleHint(mapRes?.englishTitle) ? mapRes?.englishTitle : null) ||
+    (!isPlaceholderTitleHint(rawInfo?.englishTitle) ? rawInfo?.englishTitle : null) ||
     (!isPlaceholderTitleHint(rawInfo?.title) ? rawInfo?.title : null) ||
     (!isPlaceholderTitleHint(resolved.title) ? resolved.title : null) ||
     (!isPlaceholderTitleHint(d?.title) ? d?.title : null) ||
     safeTitleHint ||
     `Anime #${rawId}`;
 
-  const recommendations: any[] = recRes.ok && Array.isArray(recRes.data?.data)
-    ? recRes.data.data.slice(0, 12).map((r: any) => ({
-        id: String(r.animeId || r.malId || r.id),
-        mal_id: Number(r.animeId || r.malId || r.id) || undefined,
-        malId: Number(r.animeId || r.malId || r.id) || undefined,
-        title: r.title,
-        poster: r.image || r.poster || '',
-        banner: r.image || r.poster || '',
-        source: 'anivault',
-      }))
-    : [];
+  const rawRecList = recRes.ok && Array.isArray(recRes.data?.data) ? recRes.data.data : [];
 
-  const relations = await aniVaultGetAnimeSeasons(rawId, displayTitle, {
-    anilistId: alId || undefined,
-    malId: malId || undefined,
-    format: rawInfo?.format || resolved.format || explicitIds?.format,
-  }).catch(() => []);
+  const [recommendations, relations] = await Promise.all([
+    enrichRecommendationsWithAniList(rawRecList).catch(() => []),
+    aniVaultGetAnimeSeasons(rawId, displayTitle, {
+      anilistId: alId || undefined,
+      malId: malId || undefined,
+      format: rawInfo?.format || resolved.format || explicitIds?.format,
+    }).catch(() => []),
+  ]);
 
   const rawDirectorList = [
     ...(typeof d?.director === 'string' ? [d.director] : []),
@@ -2611,7 +3163,7 @@ export async function aniVaultGetAnimeDetails(
 export async function aniVaultGetEpisodes(
   rawId: string,
   titleHint?: string,
-  explicitIds?: { anilistId?: number; malId?: number; format?: string }
+  explicitIds?: { anilistId?: number; malId?: number; format?: string; season?: number }
 ) {
   const safeTitleHint = isPlaceholderTitleHint(titleHint) ? undefined : titleHint?.trim();
   const resolved = await resolveAnimeIdentifiers({
@@ -2628,8 +3180,27 @@ export async function aniVaultGetEpisodes(
   const idParam = resolved.anilistId ? `anilistId=${resolved.anilistId}` : `malId=${resolved.malId}`;
   const malId = resolved.malId;
   const alId = resolved.anilistId;
+  const reqSeason =
+    explicitIds?.season && Number.isFinite(Number(explicitIds.season)) && Number(explicitIds.season) >= 1
+      ? Math.trunc(Number(explicitIds.season))
+      : undefined;
 
-  const [megaplayRes, malEpRes, alEpRes, avxEpRes, seasonPool, infoCountRes, malAnimeDetailRes] = await Promise.all([
+  const detectedEarlyMovie = normalizeAnimeFormat(explicitIds?.format || resolved.format) === 'MOVIE';
+  const hubLookupTitles = Array.from(
+    new Set(
+      [
+        resolved.title,
+        resolved.romajiTitle,
+        safeTitleHint,
+        ...(Array.isArray(resolved.aliases) ? resolved.aliases : []),
+        ...deriveParentFranchiseStems([resolved.title || '', resolved.romajiTitle || '', safeTitleHint || '']),
+      ]
+        .map((t) => String(t || '').trim())
+        .filter((t) => t && !isPlaceholderTitleHint(t))
+    )
+  );
+
+  const [megaplayRes, malEpRes, alEpRes, avxEpRes, seasonPool, infoCountRes, malAnimeDetailRes, hubStruct] = await Promise.all([
     aniVaultFetchJson<any>(`/api/episodes?${idParam}&source=megaplay`, { ttlSec: 600, timeoutMs: 8000 }),
     malId ? aniVaultFetchJson<any>(`/api/mal/anime/${malId}/episodes?page=1`, { ttlSec: 900, timeoutMs: 7000 }) : Promise.resolve({ ok: false, status: 404, data: null }),
     malId ? aniVaultFetchJson<any>(`/api/anilist/episodes?malId=${malId}`, { ttlSec: 900, timeoutMs: 7000 }) : Promise.resolve({ ok: false, status: 404, data: null }),
@@ -2637,6 +3208,14 @@ export async function aniVaultGetEpisodes(
     getSeasonMediaPool().catch(() => ({ media: [] as any[], banners: {} as Record<string, string>, season: null, seasonYear: null })),
     aniVaultFetchJson<any>(`/api/info?${idParam}`, { ttlSec: 900, timeoutMs: 5000 }).catch(() => ({ ok: false, status: 404, data: null })),
     malId ? aniVaultFetchJson<any>(`/api/anime?malId=${malId}`, { ttlSec: 900, timeoutMs: 5000 }).catch(() => ({ ok: false, status: 404, data: null })) : Promise.resolve({ ok: false, status: 404, data: null }),
+    detectedEarlyMovie
+      ? Promise.resolve(null)
+      : renimeGetVerifiedSeasonStructure({
+          titles: hubLookupTitles,
+          anilistId: alId,
+          malId,
+          isMovie: false,
+        }).catch(() => null),
   ]);
 
   const seasonMatch = (seasonPool.media || []).find(
@@ -2671,6 +3250,60 @@ export async function aniVaultGetEpisodes(
     }
   }
 
+  // Verified multi-season WAW/ReNime hub episode mapping (e.g. Naruto S1-S5 = 220, Shippuden S1-S16 = 361, One Piece S1/S20 = 113, AoT S1-S4 = 89)
+  if (
+    !detectedIsMovie &&
+    hubStruct &&
+    Array.isArray(hubStruct.seasons) &&
+    hubStruct.seasons.length >= 2 &&
+    (hubStruct.provider === 'watchanimeworld' || reqSeason !== undefined)
+  ) {
+    const targetSeasons =
+      reqSeason !== undefined
+        ? hubStruct.seasons.filter((s) => s.seasonNumber === reqSeason)
+        : hubStruct.seasons;
+
+    if (targetSeasons.length > 0) {
+      const resolvedSeasonOfAlId = deriveCanonicalSeasonNumber({
+        titles: [resolved.title, resolved.romajiTitle, ...(resolved.aliases || [])].filter(Boolean) as string[],
+        currentFormat: explicitIds?.format || resolved.format,
+      });
+      const mappedHubEps: any[] = [];
+      for (const sBucket of targetSeasons) {
+        const metaBelongsToBucket =
+          sBucket.episodeStart > 2 ||
+          sBucket.seasonNumber === 1 ||
+          resolvedSeasonOfAlId === sBucket.seasonNumber;
+        for (const hEp of sBucket.episodes) {
+          const malInfo = metaBelongsToBucket ? malByNum.get(hEp.providerEpisodeNumber) : undefined;
+          const alInfo = metaBelongsToBucket ? alThumbByNum.get(hEp.providerEpisodeNumber) : undefined;
+          mappedHubEps.push({
+            id: hEp.id,
+            providerEpisodeId: hEp.id,
+            seasonNumber: sBucket.seasonNumber,
+            seasonEpisodeNumber: hEp.seasonEpisodeNumber,
+            number: reqSeason !== undefined ? hEp.seasonEpisodeNumber : hEp.providerEpisodeNumber,
+            episodeNumber: hEp.providerEpisodeNumber,
+            providerEpisodeNumber: hEp.providerEpisodeNumber,
+            globalEpisodeNumber: hEp.providerEpisodeNumber,
+            title:
+              sanitizeTitleText(malInfo?.title || alInfo?.title || '') ||
+              hEp.title ||
+              `Episode ${hEp.seasonEpisodeNumber}`,
+            thumbnail: alInfo?.thumbnail || hEp.thumbnail || '',
+            aired: malInfo?.aired || undefined,
+            filler: Boolean(malInfo?.filler),
+            recap: Boolean(malInfo?.recap),
+            provider: hubStruct.provider,
+          });
+        }
+      }
+      if (mappedHubEps.length > 0) {
+        return mappedHubEps;
+      }
+    }
+  }
+
   const seasonEpCount = Number(seasonMatch?.episodes) || 0;
   const nextAiring = Number(seasonMatch?.nextAiringEpisode?.episode) || 0;
   const infoEpCount = Number(infoCountRes.ok ? infoCountRes.data?.episodeCount : 0) || 0;
@@ -2697,6 +3330,8 @@ export async function aniVaultGetEpisodes(
     return [
       {
         id: primaryEp?.id || `${alId || malId}-movie-1`,
+        seasonNumber: 1,
+        seasonEpisodeNumber: 1,
         number: 1,
         episodeNumber: 1,
         title: movieTitle,
@@ -2707,6 +3342,7 @@ export async function aniVaultGetEpisodes(
     ];
   }
 
+  const assignedSeasonNum = reqSeason || 1;
   const primaryEps = megaplayEps.length > 0 ? megaplayEps : avxSubEps;
   if (primaryEps.length > 0) {
     const baseList = primaryEps.map((ep: any, idx: number) => {
@@ -2715,8 +3351,11 @@ export async function aniVaultGetEpisodes(
       const alInfo = alThumbByNum.get(num);
       return {
         id: ep.id || `${alId || malId}-ep-${num}`,
+        seasonNumber: assignedSeasonNum,
+        seasonEpisodeNumber: num,
         number: num,
         episodeNumber: num,
+        providerEpisodeNumber: num,
         title: sanitizeTitleText(malInfo?.title || alInfo?.title || ep.title || '') || `Episode ${num}`,
         thumbnail: alInfo?.thumbnail || '',
         aired: malInfo?.aired || undefined,
@@ -2732,8 +3371,11 @@ export async function aniVaultGetEpisodes(
           const alInfo = alThumbByNum.get(num);
           baseList.push({
             id: `${alId || malId}-ep-${num}`,
+            seasonNumber: assignedSeasonNum,
+            seasonEpisodeNumber: num,
             number: num,
             episodeNumber: num,
+            providerEpisodeNumber: num,
             title: sanitizeTitleText(malInfo?.title || alInfo?.title || '') || `Episode ${num}`,
             thumbnail: alInfo?.thumbnail || '',
             aired: malInfo?.aired || undefined,
@@ -2753,8 +3395,11 @@ export async function aniVaultGetEpisodes(
       const alInfo = alThumbByNum.get(num);
       return {
         id: `${alId || malId}-ep-${num}`,
+        seasonNumber: assignedSeasonNum,
+        seasonEpisodeNumber: num,
         number: num,
         episodeNumber: num,
+        providerEpisodeNumber: num,
         title: sanitizeTitleText(m.title || alInfo?.title || '') || `Episode ${num}`,
         thumbnail: alInfo?.thumbnail || '',
         aired: m.aired || undefined,
@@ -2769,8 +3414,11 @@ export async function aniVaultGetEpisodes(
           const alInfo = alThumbByNum.get(num);
           malMapped.push({
             id: `${alId || malId}-ep-${num}`,
+            seasonNumber: assignedSeasonNum,
+            seasonEpisodeNumber: num,
             number: num,
             episodeNumber: num,
+            providerEpisodeNumber: num,
             title: sanitizeTitleText(alInfo?.title || '') || `Episode ${num}`,
             thumbnail: alInfo?.thumbnail || '',
             aired: undefined,
@@ -2790,8 +3438,11 @@ export async function aniVaultGetEpisodes(
       const alInfo = alThumbByNum.get(num);
       return {
         id: `${alId || malId}-ep-${num}`,
+        seasonNumber: assignedSeasonNum,
+        seasonEpisodeNumber: num,
         number: num,
         episodeNumber: num,
+        providerEpisodeNumber: num,
         title: sanitizeTitleText(alInfo?.title || '') || `Episode ${num}`,
         thumbnail: alInfo?.thumbnail || '',
       };
@@ -3059,9 +3710,10 @@ async function fetchTitleAliasesAndFormat(alId: number | null, malId: number | n
   expectedEpisodes?: number;
   prequelTitles?: string[];
   malId?: number;
+  status?: string;
 }> {
   const safeFallback = isPlaceholderTitleHint(fallbackTitle) ? '' : fallbackTitle.trim();
-  const cacheKey = `title_aliases_v7:${alId || ''}:${malId || ''}:${safeFallback.toLowerCase()}`;
+  const cacheKey = `title_aliases_v8:${alId || ''}:${malId || ''}:${safeFallback.toLowerCase()}`;
   const cached = getCache<{
     titles: string[];
     isMovie: boolean;
@@ -3077,6 +3729,7 @@ async function fetchTitleAliasesAndFormat(alId: number | null, malId: number | n
     expectedEpisodes?: number;
     prequelTitles?: string[];
     malId?: number;
+    status?: string;
   }>(cacheKey);
   if (cached) return cached;
 
@@ -3103,6 +3756,7 @@ async function fetchTitleAliasesAndFormat(alId: number | null, malId: number | n
   let expectedEpisodes: number | undefined;
   let prequelTitles: string[] | undefined;
   let resolvedMalId: number | undefined = malId || undefined;
+  let resolvedStatus: string | undefined;
 
   const capWithNull = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
     Promise.race([p.catch(() => fallback), new Promise<T>((r) => setTimeout(() => r(fallback), ms))]);
@@ -3139,6 +3793,10 @@ async function fetchTitleAliasesAndFormat(alId: number | null, malId: number | n
     const rawExpEps = Number(seasonMatch?.episodes ?? mapRes?.episodes ?? inf?.episodeCount ?? ad?.episodes);
     if (Number.isFinite(rawExpEps) && rawExpEps > 0) {
       expectedEpisodes = Math.trunc(rawExpEps);
+    }
+    const rawStatus = seasonMatch?.status ?? ad?.status ?? inf?.status ?? mapRes?.status;
+    if (typeof rawStatus === 'string' && rawStatus.trim()) {
+      resolvedStatus = rawStatus.trim();
     }
 
     const rawYear = Number(seasonMatch?.seasonYear ?? seasonMatch?.startDate?.year ?? inf?.seasonYear ?? inf?.year ?? ad?.year ?? mapRes?.year);
@@ -3256,6 +3914,7 @@ async function fetchTitleAliasesAndFormat(alId: number | null, malId: number | n
     expectedEpisodes,
     prequelTitles,
     malId: resolvedMalId,
+    status: resolvedStatus,
   };
   if (titles.length > 0) setCache(cacheKey, res, 1800);
   return res;
@@ -3379,6 +4038,123 @@ function applyActiveTypeToCategorizedPayload(basePayload: any, activeType: 'sub'
   };
 }
 
+async function resolveSeasonMappedEpisodeContext(params: {
+  alId: number | null;
+  malId: number | null;
+  titles: string[];
+  relations?: any[];
+  isMovie: boolean;
+  requestedEp: number;
+  seasonNum: number;
+}): Promise<{
+  globalEp: number;
+  renimeEp: number;
+  globalAlId: number | null;
+  globalMalId: number | null;
+}> {
+  const { alId, malId, titles, relations = [], isMovie, requestedEp, seasonNum } = params;
+  if (isMovie || seasonNum <= 1) {
+    return { globalEp: requestedEp, renimeEp: requestedEp, globalAlId: alId, globalMalId: malId };
+  }
+
+  const hubStruct = await renimeGetVerifiedSeasonStructure({
+    titles,
+    anilistId: alId,
+    malId,
+    isMovie: false,
+  }).catch(() => null);
+
+  let globalEp = requestedEp;
+  const renimeEp = requestedEp;
+  let globalAlId = alId;
+  let globalMalId = malId;
+
+  if (hubStruct && Array.isArray(hubStruct.seasons) && hubStruct.seasons.length > 1) {
+    const sBucket = hubStruct.seasons.find((s) => s.seasonNumber === seasonNum);
+    if (sBucket && sBucket.episodes.length > 0) {
+      if (sBucket.episodeStart > 2) {
+        // Cumulative global numbering hub (Naruto S2=58..100, Shippuden S11=221..242, One Piece S20=892..943)
+        const hit =
+          sBucket.episodes.find((e) => e.seasonEpisodeNumber === requestedEp) ||
+          sBucket.episodes.find((e) => e.providerEpisodeNumber === requestedEp);
+        if (hit) {
+          globalEp = hit.providerEpisodeNumber;
+        }
+      } else {
+        // Relative per-season hub (e.g. AoT S3 = 22 eps spanning AniList 99147 [12] + 104578 [10], S4 = 30 eps spanning 110277 + 131681 + 146984)
+        const filterMatchingSeasonEntries = (pool: any[]) =>
+          pool
+            .filter((r) => {
+              if (!r || r.isSeparateSeries || r.isInternalSeasonHub) return false;
+              const fmt = String(r.format || r.type || '').toUpperCase();
+              if (fmt !== 'TV' && fmt !== 'ONA' && fmt !== 'TV_SHORT') return false;
+              const rTitles = [r.title, r.englishTitle, r.romajiTitle].filter(Boolean);
+              const rSeason = extractSeasonFromTitle(rTitles.join(' '));
+              return (
+                rSeason === seasonNum ||
+                (seasonNum === 4 && /\bfinal\s+season\b/i.test(rTitles.join(' ')))
+              );
+            })
+            .sort((a, b) => (Number(a.year || a.season_year) || 0) - (Number(b.year || b.season_year) || 0) || (Number(a.anilistId) || 0) - (Number(b.anilistId) || 0));
+
+        let sameSeriesTv = filterMatchingSeasonEntries(relations);
+        if (sameSeriesTv.length === 0 && (alId || malId)) {
+          const fullSeasons = await aniVaultGetAnimeSeasons(String(alId || malId)).catch(() => []);
+          sameSeriesTv = filterMatchingSeasonEntries(fullSeasons);
+        }
+
+        if (sameSeriesTv.length > 0) {
+          let cursor = 0;
+          let matchedPart = false;
+          for (const part of sameSeriesTv) {
+            const pCount = Number(part.episodes) || 0;
+            if (pCount > 0 && requestedEp > cursor && requestedEp <= cursor + pCount) {
+              globalAlId = Number(part.anilistId) || globalAlId;
+              globalMalId = Number(part.malId) || globalMalId;
+              globalEp = requestedEp - cursor;
+              matchedPart = true;
+              break;
+            }
+            if (pCount <= 0) {
+              globalAlId = Number(part.anilistId) || globalAlId;
+              globalMalId = Number(part.malId) || globalMalId;
+              matchedPart = true;
+              break;
+            }
+            cursor += pCount;
+          }
+          // Walk direct TV SEQUEL hops (e.g. AoT S3 Part 2 [104578], S4 Part 2 [131681]) if requestedEp exceeds Part 1 count
+          if (!matchedPart && cursor > 0 && requestedEp > cursor) {
+            let curAl = Number(sameSeriesTv[sameSeriesTv.length - 1]?.anilistId) || 0;
+            for (let hop = 0; hop < 3 && curAl > 0; hop++) {
+              const mapData = await fetchAnivexaMapData(curAl).catch(() => null);
+              const nextTvSeq = Array.isArray(mapData?.relations)
+                ? mapData.relations.find((r: any) => {
+                    const rt = String(r?.relationType || '').toUpperCase();
+                    const fmt = String(r?.format || '').toUpperCase();
+                    return rt === 'SEQUEL' && (fmt === 'TV' || fmt === 'TV_SPECIAL' || fmt === 'ONA');
+                  })
+                : null;
+              if (!nextTvSeq || !nextTvSeq.anilistId) break;
+              const nCount = Number(nextTvSeq.episodes) || 0;
+              if (nCount <= 0 || requestedEp <= cursor + nCount) {
+                globalAlId = Number(nextTvSeq.anilistId);
+                globalMalId = Number(nextTvSeq.malId) || globalMalId;
+                globalEp = requestedEp - cursor;
+                break;
+              }
+              cursor += nCount;
+              curAl = Number(nextTvSeq.anilistId);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { globalEp, renimeEp, globalAlId, globalMalId };
+}
+
 export async function aniVaultGetCategorizedServers(params: {
   id?: string;
   title?: string;
@@ -3485,7 +4261,7 @@ export async function aniVaultGetCategorizedServers(params: {
           currentYear: preAliases?.year,
           currentFormat: normCatFmt,
         });
-  const catCacheKey = `cat_srv_v12:${alId || ''}:${malId || ''}:${cleanZanixId || ''}:${!alId && !malId ? String(params.id || '').trim().toLowerCase() : ''}:${normCatFmt}:s${initialSeasonNum}:e${ep}:${animeTitle.toLowerCase().trim()}`;
+  const catCacheKey = `cat_srv_v13:${alId || ''}:${malId || ''}:${cleanZanixId || ''}:${!alId && !malId ? String(params.id || '').trim().toLowerCase() : ''}:${normCatFmt}:s${initialSeasonNum}:e${ep}:${animeTitle.toLowerCase().trim()}`;
   const cachedCat = getCache<any>(catCacheKey);
   if (cachedCat && !cachedCat.partial) {
     return applyActiveTypeToCategorizedPayload(cachedCat, activeType);
@@ -3532,7 +4308,33 @@ export async function aniVaultGetCategorizedServers(params: {
       normalizeAnimeFormat(resolved?.format || callerFormatHint) === 'MOVIE';
     const expectedFmt = isMovie ? 'MOVIE' : (aliasResult.format || resolved?.format || callerFormatHint || undefined);
 
-    const idParam = alId ? `anilistId=${alId}` : (malId ? `malId=${malId}` : '');
+    const derivedSeason = deriveCanonicalSeasonNumber({
+      explicitSeason: params.season,
+      titles: wawTitleCandidates,
+      relations: (aliasResult as any).relations,
+      currentYear: (aliasResult as any).year,
+      currentFormat: expectedFmt,
+    });
+    const detectedSeasonNum =
+      !params.season && derivedSeason <= 1 && (aliasResult as any).seasonNumber > 1
+        ? (aliasResult as any).seasonNumber
+        : derivedSeason;
+
+    const seasonMappedCtx = await resolveSeasonMappedEpisodeContext({
+      alId,
+      malId,
+      titles: wawTitleCandidates,
+      relations: (aliasResult as any).relations,
+      isMovie,
+      requestedEp: ep,
+      seasonNum: detectedSeasonNum,
+    });
+    const effectiveAlId = seasonMappedCtx.globalAlId;
+    const effectiveMalId = seasonMappedCtx.globalMalId;
+    const globalEp = seasonMappedCtx.globalEp;
+    const renimeEp = seasonMappedCtx.renimeEp;
+
+    const idParam = effectiveAlId ? `anilistId=${effectiveAlId}` : (effectiveMalId ? `malId=${effectiveMalId}` : '');
 
     // Probe all Approved APIs (AniVault, Anivexa, ReNime, Zanix) in parallel while tracking timeouts/failures independently
     const isTransientFetchFailure = (res: { ok?: boolean; status?: number; error?: string } | null | undefined): boolean => {
@@ -3558,19 +4360,47 @@ export async function aniVaultGetCategorizedServers(params: {
       },
     };
 
+    const prequelEpisodesCount = (aliasResult as any).prequelEpisodes || 0;
+    const immediatePrequelEpCount = (aliasResult as any).immediatePrequelEpisodes || 0;
+    const expectedEpisodesCount = (aliasResult as any).expectedEpisodes || resolved?.episodeCount || 0;
+    const isFinishedShow = /finish/i.test(String((aliasResult as any).status || ''));
+
     const megaplayTask = (async () => {
       const t0 = Date.now();
-      const [avSub, avDub] = await Promise.all([
+      const shouldCheckEpList = Boolean(
+        idParam && !isMovie && (globalEp > 1 || (expectedEpisodesCount > 0 && globalEp > expectedEpisodesCount))
+      );
+      const [avSub, avDub, mpEpRes] = await Promise.all([
         idParam
-          ? aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${ep}&type=sub&source=megaplay`, { ttlSec: 180, timeoutMs: 6000 })
+          ? aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=sub&source=megaplay`, { ttlSec: 180, timeoutMs: 6000 })
           : Promise.resolve({ ok: false, status: 0, data: null }),
         idParam
-          ? aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${ep}&type=dub&source=megaplay`, { ttlSec: 180, timeoutMs: 6000 })
+          ? aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=dub&source=megaplay`, { ttlSec: 180, timeoutMs: 6000 })
+          : Promise.resolve({ ok: false, status: 0, data: null }),
+        shouldCheckEpList
+          ? aniVaultFetchJson<any>(`/api/episodes?${idParam}&source=megaplay`, { ttlSec: 1800, timeoutMs: 2500 }).catch(() => ({ ok: false, status: 0, data: null }))
           : Promise.resolve({ ok: false, status: 0, data: null }),
       ]);
-      const hadTransient = Boolean(idParam && (isTransientFetchFailure(avSub) || isTransientFetchFailure(avDub)));
+      const mpEps: any[] = mpEpRes?.ok && Array.isArray(mpEpRes?.data?.episodes) ? mpEpRes.data.episodes : [];
+      const maxMpEp = mpEps.reduce((mx, e) => {
+        const n = Number(e?.num ?? e?.episode ?? e?.number ?? e?.id);
+        return Number.isFinite(n) && n > mx ? n : mx;
+      }, 0);
+      const outOfRangeOnMegaplay =
+        !isMovie &&
+        ((isFinishedShow && expectedEpisodesCount > 0 && globalEp > expectedEpisodesCount) ||
+          (maxMpEp > 0 && globalEp > maxMpEp && (isFinishedShow || globalEp > maxMpEp + 2)));
+      const hadTransient = Boolean(idParam && !outOfRangeOnMegaplay && (isTransientFetchFailure(avSub) || isTransientFetchFailure(avDub)));
       if (hadTransient) {
         incompleteProviders.add('megaplay');
+      }
+      if (outOfRangeOnMegaplay) {
+        return {
+          avSub: { ok: false, status: 404, data: null },
+          avDub: { ok: false, status: 404, data: null },
+          elapsedMs: Date.now() - t0,
+          hadTransient: false,
+        };
       }
       return { avSub, avDub, elapsedMs: Date.now() - t0, hadTransient };
     })();
@@ -3579,19 +4409,19 @@ export async function aniVaultGetCategorizedServers(params: {
       const t0 = Date.now();
       if (!idParam) return { subEntries: [] as any[], dubEntries: [] as any[], elapsedMs: 0, hadTransient: false };
       const [avSub, avDub] = await Promise.all([
-        aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${ep}&type=sub&source=anikoto`, { ttlSec: 180, timeoutMs: 6000 }),
-        aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${ep}&type=dub&source=anikoto`, { ttlSec: 180, timeoutMs: 6000 }),
+        aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=sub&source=anikoto`, { ttlSec: 180, timeoutMs: 6000 }),
+        aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=dub&source=anikoto`, { ttlSec: 180, timeoutMs: 6000 }),
       ]);
       const hadTransient = isTransientFetchFailure(avSub) || isTransientFetchFailure(avDub);
       if (hadTransient) {
         incompleteProviders.add('anikoto');
       }
       const subEntries =
-        avSub.ok && avSub.data && verifyUpstreamPayload(avSub.data, { alId, malId, ep })
+        avSub.ok && avSub.data && verifyUpstreamPayload(avSub.data, { alId: effectiveAlId, malId: effectiveMalId, ep: globalEp })
           ? collectNestedServerItems(avSub.data, 'anikoto', 'sub').filter((e) => !e.category || e.category === 'sub')
           : [];
       const dubEntries =
-        avDub.ok && !isDubRequestFallbackToSub(avDub, 'dub') && avDub.data && verifyUpstreamPayload(avDub.data, { alId, malId, ep })
+        avDub.ok && !isDubRequestFallbackToSub(avDub, 'dub') && avDub.data && verifyUpstreamPayload(avDub.data, { alId: effectiveAlId, malId: effectiveMalId, ep: globalEp })
           ? collectNestedServerItems(avDub.data, 'anikoto', 'englishDub').filter((e) => !e.category || e.category === 'englishDub')
           : [];
       return { subEntries, dubEntries, elapsedMs: Date.now() - t0, hadTransient };
@@ -3601,10 +4431,10 @@ export async function aniVaultGetCategorizedServers(params: {
       const t0 = Date.now();
       const [avSub, avDub] = await Promise.all([
         idParam
-          ? aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${ep}&type=sub&source=zokoanime`, { ttlSec: 300, timeoutMs: 6000 })
+          ? aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${globalEp}&type=sub&source=zokoanime`, { ttlSec: 300, timeoutMs: 6000 })
           : Promise.resolve({ ok: false, status: 0, data: null }),
         idParam
-          ? aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${ep}&type=dub&source=zokoanime`, { ttlSec: 300, timeoutMs: 6000 })
+          ? aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${globalEp}&type=dub&source=zokoanime`, { ttlSec: 300, timeoutMs: 6000 })
           : Promise.resolve({ ok: false, status: 0, data: null }),
       ]);
       const hadTransient = Boolean(idParam && (isTransientFetchFailure(avSub) || isTransientFetchFailure(avDub)));
@@ -3612,8 +4442,8 @@ export async function aniVaultGetCategorizedServers(params: {
         incompleteProviders.add('zokoanime');
       }
 
-      const subOk = avSub.ok && avSub.data && verifyUpstreamPayload(avSub.data, { alId, malId, ep, titles: wawTitleCandidates, format: isMovie ? 'MOVIE' : resolved?.format }) && (avSub.data.m3u8 || avSub.data.hlsProxyUrl || avSub.data.embedUrl);
-      const dubOk = avDub.ok && !isDubRequestFallbackToSub(avDub, 'dub') && avDub.data && verifyUpstreamPayload(avDub.data, { alId, malId, ep, titles: wawTitleCandidates, format: isMovie ? 'MOVIE' : resolved?.format }) && (avDub.data.m3u8 || avDub.data.hlsProxyUrl || avDub.data.embedUrl);
+      const subOk = avSub.ok && avSub.data && verifyUpstreamPayload(avSub.data, { alId: effectiveAlId, malId: effectiveMalId, ep: globalEp, titles: wawTitleCandidates, format: isMovie ? 'MOVIE' : resolved?.format }) && (avSub.data.m3u8 || avSub.data.hlsProxyUrl || avSub.data.embedUrl);
+      const dubOk = avDub.ok && !isDubRequestFallbackToSub(avDub, 'dub') && avDub.data && verifyUpstreamPayload(avDub.data, { alId: effectiveAlId, malId: effectiveMalId, ep: globalEp, titles: wawTitleCandidates, format: isMovie ? 'MOVIE' : resolved?.format }) && (avDub.data.m3u8 || avDub.data.hlsProxyUrl || avDub.data.embedUrl);
 
       return {
         subList: subOk ? [avSub.data] : [],
@@ -3626,7 +4456,7 @@ export async function aniVaultGetCategorizedServers(params: {
     const desidubTask = (async () => {
       const t0 = Date.now();
       if (!idParam) return { entries: [] as Array<{ raw: any; source: string; category?: string }>, elapsedMs: 0, hadTransient: false };
-      const avDesi = await aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${ep}&type=all&source=desidub`, {
+      const avDesi = await aniVaultFetchJson<any>(`/api/servers?${idParam}&ep=${globalEp}&type=all&source=desidub`, {
         ttlSec: 120,
         cache404TtlSec: 15,
         timeoutMs: 5000,
@@ -3636,38 +4466,23 @@ export async function aniVaultGetCategorizedServers(params: {
         incompleteProviders.add('desidub');
       }
 
-      const entries = avDesi.ok && avDesi.data && verifyUpstreamPayload(avDesi.data, { alId, malId, ep })
+      const entries = avDesi.ok && avDesi.data && verifyUpstreamPayload(avDesi.data, { alId: effectiveAlId, malId: effectiveMalId, ep: globalEp })
         ? collectNestedServerItems(avDesi.data, 'desidub', 'hindiDub')
         : [];
       return { entries, elapsedMs: Date.now() - t0, hadTransient };
     })();
 
-    const derivedSeason = deriveCanonicalSeasonNumber({
-      explicitSeason: params.season,
-      titles: wawTitleCandidates,
-      relations: (aliasResult as any).relations,
-      currentYear: (aliasResult as any).year,
-      currentFormat: expectedFmt,
-    });
-    const detectedSeasonNum =
-      !params.season && derivedSeason <= 1 && (aliasResult as any).seasonNumber > 1
-        ? (aliasResult as any).seasonNumber
-        : derivedSeason;
-    const prequelEpisodesCount = (aliasResult as any).prequelEpisodes || 0;
-    const immediatePrequelEpCount = (aliasResult as any).immediatePrequelEpisodes || 0;
-    const expectedEpisodesCount = (aliasResult as any).expectedEpisodes || resolved?.episodeCount || 0;
-
     // Lightweight episode title hint (reuses MAL episode cache) for disambiguating merged TVDB cours like Demon Slayer Entertainment District vs Swordsmith Village
     let expectedEpisodeTitle: string | undefined;
-    if (!isMovie && malId && detectedSeasonNum > 1) {
+    if (!isMovie && effectiveMalId && detectedSeasonNum > 1) {
       try {
-        const malPage = Math.max(1, Math.ceil(ep / 100));
-        const malEpRes = await aniVaultFetchJson<any>(`/api/mal/anime/${malId}/episodes?page=${malPage}`, {
+        const malPage = Math.max(1, Math.ceil(globalEp / 100));
+        const malEpRes = await aniVaultFetchJson<any>(`/api/mal/anime/${effectiveMalId}/episodes?page=${malPage}`, {
           ttlSec: 1800,
           timeoutMs: 1400,
         }).catch(() => null);
         const malRows: any[] = malEpRes?.ok && Array.isArray(malEpRes.data?.data) ? malEpRes.data.data : [];
-        const epRow = malRows.find((r: any) => Number(r?.malId ?? r?.episode ?? r?.number) === ep) || malRows[ep - 1];
+        const epRow = malRows.find((r: any) => Number(r?.malId ?? r?.episode ?? r?.number) === globalEp) || malRows[globalEp - 1];
         if (epRow?.title && typeof epRow.title === 'string') {
           expectedEpisodeTitle = epRow.title.trim();
         }
@@ -3691,11 +4506,11 @@ export async function aniVaultGetCategorizedServers(params: {
       withTimeoutStatus(
         discoverExternalApiServers({
           id: params.id,
-          anilistId: alId,
-          malId,
+          anilistId: effectiveAlId,
+          malId: effectiveMalId,
           title: animeTitle,
           titles: wawTitleCandidates,
-          ep,
+          ep: globalEp,
           isMovie,
         }),
         10000,
@@ -3703,12 +4518,12 @@ export async function aniVaultGetCategorizedServers(params: {
       ),
       withTimeoutStatus(
         discoverAnivexaServers({
-          anilistId: alId,
-          malId,
+          anilistId: effectiveAlId,
+          malId: effectiveMalId,
           title: animeTitle,
           titles: wawTitleCandidates,
           format: expectedFmt,
-          ep,
+          ep: globalEp,
         }),
         12000,
         { sub: [], englishDub: [], hindiDub: [], koreanDub: [], embed: [], byCategory: {}, dubGroups: [], partial: true, incompleteProviders: ['anivexa:timeout'] }
@@ -3720,7 +4535,7 @@ export async function aniVaultGetCategorizedServers(params: {
           title: animeTitle,
           titles: wawTitleCandidates,
           prequelTitles: (aliasResult as any).prequelTitles,
-          ep,
+          ep: renimeEp,
           season: detectedSeasonNum,
           isMovie,
           prequelEpisodes: prequelEpisodesCount,
@@ -3733,13 +4548,13 @@ export async function aniVaultGetCategorizedServers(params: {
       ),
       withTimeoutStatus(
         discoverZanixServersForEpisode({
-          zanixId: cleanZanixId,
-          anilistId: alId,
-          malId,
+          zanixId: effectiveAlId === alId ? cleanZanixId : undefined,
+          anilistId: effectiveAlId,
+          malId: effectiveMalId,
           title: animeTitle,
           titles: wawTitleCandidates,
           format: expectedFmt,
-          ep,
+          ep: globalEp,
         }),
         7500,
         { connected: false, animeId: null, episodeId: null, sub: [], dub: [], raw: [] }
@@ -3846,7 +4661,7 @@ export async function aniVaultGetCategorizedServers(params: {
       pushUniqueCategorizedServer(categoriesMap[catKey], item);
     };
 
-    const ctxCheck = { alId, malId, ep, titles: wawTitleCandidates, format: expectedFmt };
+    const ctxCheck = { alId: effectiveAlId, malId: effectiveMalId, ep: globalEp, titles: wawTitleCandidates, format: expectedFmt };
     const episodeDownloads: Array<ServerDownloadLink & { type?: string; lang?: string; serverName?: string }> = [];
 
     const recordDownloads = (
@@ -4855,9 +5670,31 @@ export async function aniVaultResolveServerStream(params: {
   }
 
   const wawInput = { titles: wawTitleCandidates, title: animeTitle, isMovie };
-  const ctxCheck = { alId, malId, ep, titles: wawTitleCandidates, format: expectedFmt };
+  const resolveSeasonNum = deriveCanonicalSeasonNumber({
+    explicitSeason: params.season,
+    titles: wawTitleCandidates,
+    relations: (preAliases as any)?.relations,
+    currentYear: (preAliases as any)?.year,
+    currentFormat: expectedFmt,
+  });
+  const seasonMappedCtx = await resolveSeasonMappedEpisodeContext({
+    alId,
+    malId,
+    titles: wawTitleCandidates,
+    relations: (preAliases as any)?.relations,
+    isMovie,
+    requestedEp: ep,
+    seasonNum: resolveSeasonNum,
+  });
+  const effectiveAlId = seasonMappedCtx.globalAlId;
+  const effectiveMalId = seasonMappedCtx.globalMalId;
+  const globalEp = seasonMappedCtx.globalEp;
+  const renimeEp = seasonMappedCtx.renimeEp;
+
+  const ctxCheck = { alId: effectiveAlId, malId: effectiveMalId, ep: globalEp, titles: wawTitleCandidates, format: expectedFmt };
   const streamIdentity = {
     episode: ep,
+    season: resolveSeasonNum,
     anilistId: alId,
     malId,
     animeTitle,
@@ -4939,12 +5776,12 @@ export async function aniVaultResolveServerStream(params: {
 
     if (!zanixEpisodeId) {
       const disc = await discoverZanixServersForEpisode({
-        anilistId: alId,
-        malId,
+        anilistId: effectiveAlId,
+        malId: effectiveMalId,
         title: animeTitle,
         titles: wawTitleCandidates,
         format: expectedFmt,
-        ep,
+        ep: globalEp,
       }).catch(() => ({ connected: false, animeId: null, episodeId: null, sub: [], dub: [], raw: [] }));
       zanixEpisodeId = disc.episodeId || '';
     }
@@ -5021,20 +5858,13 @@ export async function aniVaultResolveServerStream(params: {
       };
     }
 
-    const resolveSeasonNum = deriveCanonicalSeasonNumber({
-      explicitSeason: params.season,
-      titles: wawTitleCandidates,
-      relations: (preAliases as any)?.relations,
-      currentYear: (preAliases as any)?.year,
-      currentFormat: expectedFmt,
-    });
     const resolvePrequelEps = (preAliases as any)?.prequelEpisodes || 0;
     const renimeData = await getRenimeEpisodeSources({
       anilistId: alId,
       malId,
       title: animeTitle,
       titles: wawTitleCandidates,
-      ep,
+      ep: renimeEp,
       season: resolveSeasonNum,
       isMovie,
       prequelEpisodes: resolvePrequelEps,
@@ -5079,16 +5909,16 @@ export async function aniVaultResolveServerStream(params: {
   if (provRaw.startsWith('anivexa:') || rawServerId.startsWith('anivexa-')) {
     const avxProv = provRaw.startsWith('anivexa:')
       ? provRaw
-      : `anivexa:${rawServerId.replace(/^anivexa-/, '').split('-')[0]}:${type}:${ep}:${requestedLang}`;
+      : `anivexa:${rawServerId.replace(/^anivexa-/, '').split('-')[0]}:${type}:${globalEp}:${requestedLang}`;
     const avxRes = await resolveAnivexaServer({
       provider: avxProv,
       serverId: params.serverId,
-      anilistId: alId,
-      malId,
+      anilistId: effectiveAlId,
+      malId: effectiveMalId,
       title: animeTitle,
       titles: wawTitleCandidates,
       format: expectedFmt,
-      ep,
+      ep: globalEp,
       type,
       lang: requestedLang,
     });
@@ -5153,12 +5983,12 @@ export async function aniVaultResolveServerStream(params: {
   if (provRaw.startsWith('desidub') || rawServerId.startsWith('desidub')) {
     const desidubLang = requestedLang || 'hindi';
     const srvName = provRaw.includes(':') ? provRaw.split(':').slice(1).join(':') : '';
-    if (alId || malId) {
-      const idParam = alId ? `anilistId=${alId}` : `malId=${malId}`;
+    if (effectiveAlId || effectiveMalId) {
+      const idParam = effectiveAlId ? `anilistId=${effectiveAlId}` : `malId=${effectiveMalId}`;
       const srvParam = srvName ? `&server=${encodeURIComponent(srvName)}` : '';
       const desiReqType = desidubLang === 'japanese' ? 'sub' : 'dub';
       const watchRes = await aniVaultFetchJson<any>(
-        `/api/watch?${idParam}&ep=${ep}&type=${desiReqType}&source=desidub${srvParam}`,
+        `/api/watch?${idParam}&ep=${globalEp}&type=${desiReqType}&source=desidub${srvParam}`,
         { timeoutMs: 11000 }
       );
       if (
@@ -5210,20 +6040,13 @@ export async function aniVaultResolveServerStream(params: {
   if (provRaw.startsWith('zephyrix:') || provRaw.startsWith('abyss:')) {
     const rawToken = provRaw.split(':')[1] || requestedLang || (type === 'dub' ? 'english' : 'japanese');
     const reqSpec = getSpecForLangOrCategory(rawToken);
-    const resolveSeasonNum = deriveCanonicalSeasonNumber({
-      explicitSeason: params.season,
-      titles: wawTitleCandidates,
-      relations: (preAliases as any)?.relations,
-      currentYear: (preAliases as any)?.year,
-      currentFormat: expectedFmt,
-    });
     const resolvePrequelEps = (preAliases as any)?.prequelEpisodes || 0;
     const renimeData = await getRenimeEpisodeSources({
       anilistId: alId,
       malId,
       title: animeTitle,
       titles: wawTitleCandidates,
-      ep,
+      ep: renimeEp,
       season: resolveSeasonNum,
       isMovie,
       prequelEpisodes: resolvePrequelEps,
@@ -5260,20 +6083,13 @@ export async function aniVaultResolveServerStream(params: {
   // 3b. Dedicated non-English dub fallback resolution (Hindi, Korean, Tamil, Telugu, Spanish, French, etc.) across API 3 -> External -> API 2
   if (requestedLang && requestedLang !== 'japanese' && requestedLang !== 'english') {
     const reqSpec = getSpecForLangOrCategory(requestedLang);
-    const resolveSeasonNum = deriveCanonicalSeasonNumber({
-      explicitSeason: params.season,
-      titles: wawTitleCandidates,
-      relations: (preAliases as any)?.relations,
-      currentYear: (preAliases as any)?.year,
-      currentFormat: expectedFmt,
-    });
     const resolvePrequelEps = (preAliases as any)?.prequelEpisodes || 0;
     const renimeData = await getRenimeEpisodeSources({
       anilistId: alId,
       malId,
       title: animeTitle,
       titles: wawTitleCandidates,
-      ep,
+      ep: renimeEp,
       season: resolveSeasonNum,
       isMovie,
       prequelEpisodes: resolvePrequelEps,
@@ -5304,11 +6120,11 @@ export async function aniVaultResolveServerStream(params: {
 
     const extDisc = await discoverExternalApiServers({
       id: params.id,
-      anilistId: alId,
-      malId,
+      anilistId: effectiveAlId,
+      malId: effectiveMalId,
       title: animeTitle,
       titles: wawTitleCandidates,
-      ep,
+      ep: globalEp,
       isMovie,
     }).catch(() => ({ byCategory: {} as Record<string, any[]> }));
     const extList = (extDisc as any).byCategory?.[reqSpec.category] || [];
@@ -5318,12 +6134,12 @@ export async function aniVaultResolveServerStream(params: {
         serverId: extItem.id,
         category: reqSpec.category,
         lang: reqSpec.lang,
-        anilistId: alId,
-        malId,
+        anilistId: effectiveAlId,
+        malId: effectiveMalId,
         title: animeTitle,
         titles: wawTitleCandidates,
         format: expectedFmt,
-        ep,
+        ep: globalEp,
       });
       if (extStream && !('unavailable' in extStream) && extStream.streamUrl) {
         const candidate = { ...streamIdentity, ...extStream, subtitles: filterValidSubtitles(extStream.subtitles) };
@@ -5332,12 +6148,12 @@ export async function aniVaultResolveServerStream(params: {
     }
 
     const avxLangFallback = await resolveAnivexaFallbackStream({
-      anilistId: alId,
-      malId,
+      anilistId: effectiveAlId,
+      malId: effectiveMalId,
       title: animeTitle,
       titles: wawTitleCandidates,
       format: expectedFmt,
-      ep,
+      ep: globalEp,
       preferredLang: reqSpec.lang,
     }).catch(() => null);
     if (avxLangFallback && avxLangFallback.streamUrl) {
@@ -5351,14 +6167,14 @@ export async function aniVaultResolveServerStream(params: {
 
   // 4. ZokoAnime VIA API 1 (HLS + Embed + Download)
   if (provRaw === 'zokoanime' || provRaw.startsWith('zokoanime:')) {
-    if (!alId && !malId) {
+    if (!effectiveAlId && !effectiveMalId) {
       return { unavailable: true, error: 'Could not map anime ID for ZokoAnime.' };
     }
-    const idParam = alId ? `anilistId=${alId}` : `malId=${malId}`;
+    const idParam = effectiveAlId ? `anilistId=${effectiveAlId}` : `malId=${effectiveMalId}`;
     const preferLang = type === 'dub' ? 'english' : 'japanese';
     const wantEmbedOnly = provRaw.includes(':embed');
     const zokoRes = await aniVaultFetchJson<any>(
-      `/api/watch?${idParam}&ep=${ep}&type=${type}&source=zokoanime`,
+      `/api/watch?${idParam}&ep=${globalEp}&type=${type}&source=zokoanime`,
       { timeoutMs: 6500, ttlSec: 300 }
     );
     const isZokoUsable = (res: any) =>
@@ -5421,14 +6237,14 @@ export async function aniVaultResolveServerStream(params: {
     };
   }
 
-  if (!alId && !malId) {
+  if (!effectiveAlId && !effectiveMalId) {
     return {
       unavailable: true,
       error: `Could not map "${animeTitle || params.id || 'anime'}" to AniList or MAL ID.`,
     };
   }
 
-  const idParam = alId ? `anilistId=${alId}` : `malId=${malId}`;
+  const idParam = effectiveAlId ? `anilistId=${effectiveAlId}` : `malId=${effectiveMalId}`;
   const isExplicitServerRequest = Boolean(params.serverId);
 
   let source: 'anikoto' | 'megaplay' | 'animeheaven' = 'megaplay';
@@ -5469,7 +6285,7 @@ export async function aniVaultResolveServerStream(params: {
   const srvParam = serverName
     ? `&server=${encodeURIComponent(serverName)}${isExplicitServerRequest ? '&strict=1' : ''}`
     : '';
-  const watchPath = `/api/watch?${idParam}&ep=${ep}&type=${type}&source=${source}${srvParam}`;
+  const watchPath = `/api/watch?${idParam}&ep=${globalEp}&type=${type}&source=${source}${srvParam}`;
   const watchRes = await aniVaultFetchJson<any>(
     watchPath,
     { timeoutMs: source === 'megaplay' ? 6500 : 8500 }
@@ -5517,7 +6333,7 @@ export async function aniVaultResolveServerStream(params: {
   if (!isExplicitServerRequest) {
     // 1. Try AniKoto via API 1
     if (source !== 'anikoto') {
-      const akWatchPath = `/api/watch?${idParam}&ep=${ep}&type=${type}&source=anikoto`;
+      const akWatchPath = `/api/watch?${idParam}&ep=${globalEp}&type=${type}&source=anikoto`;
       const akRes = await aniVaultFetchJson<any>(akWatchPath, { timeoutMs: 6000 });
       if (hasValidWatchPayload(akRes)) {
         const d = akRes.data;
@@ -5543,7 +6359,7 @@ export async function aniVaultResolveServerStream(params: {
     }
 
     // 2. Try ZokoAnime via API 1
-    const zokoFb = await aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${ep}&type=${type}&source=zokoanime`, {
+    const zokoFb = await aniVaultFetchJson<any>(`/api/watch?${idParam}&ep=${globalEp}&type=${type}&source=zokoanime`, {
       timeoutMs: 6000,
       ttlSec: 300,
     });
@@ -5570,20 +6386,13 @@ export async function aniVaultResolveServerStream(params: {
     }
 
     // 3. Try ReNime (API 3) for target audio language
-    const resolveSeasonNum = deriveCanonicalSeasonNumber({
-      explicitSeason: params.season,
-      titles: wawTitleCandidates,
-      relations: (preAliases as any)?.relations,
-      currentYear: (preAliases as any)?.year,
-      currentFormat: expectedFmt,
-    });
     const resolvePrequelEps = (preAliases as any)?.prequelEpisodes || 0;
     const renimeData = await getRenimeEpisodeSources({
       anilistId: alId,
       malId,
       title: animeTitle,
       titles: wawTitleCandidates,
-      ep,
+      ep: renimeEp,
       season: resolveSeasonNum,
       isMovie,
       prequelEpisodes: resolvePrequelEps,
@@ -5613,12 +6422,12 @@ export async function aniVaultResolveServerStream(params: {
 
     // 4. Try Anivexa (API 2) failover
     const avxFallback = await resolveAnivexaFallbackStream({
-      anilistId: alId,
-      malId,
+      anilistId: effectiveAlId,
+      malId: effectiveMalId,
       title: animeTitle,
       titles: wawTitleCandidates,
       format: expectedFmt,
-      ep,
+      ep: globalEp,
       preferredLang: preferLang,
     }).catch(() => null);
     if (avxFallback && avxFallback.streamUrl) {
@@ -5629,11 +6438,11 @@ export async function aniVaultResolveServerStream(params: {
     // 5. Try registered approved adapter routes
     const extDisc = await discoverExternalApiServers({
       id: params.id,
-      anilistId: alId,
-      malId,
+      anilistId: effectiveAlId,
+      malId: effectiveMalId,
       title: animeTitle,
       titles: wawTitleCandidates,
-      ep,
+      ep: globalEp,
       isMovie,
     }).catch(() => ({ byCategory: {} as Record<string, any[]> }));
     const targetExtCat = type === 'sub' ? 'sub' : 'englishDub';
@@ -5644,12 +6453,12 @@ export async function aniVaultResolveServerStream(params: {
         serverId: extItem.id,
         category: targetExtCat,
         lang: preferLang,
-        anilistId: alId,
-        malId,
+        anilistId: effectiveAlId,
+        malId: effectiveMalId,
         title: animeTitle,
         titles: wawTitleCandidates,
         format: expectedFmt,
-        ep,
+        ep: globalEp,
       });
       if (extStream && !('unavailable' in extStream) && extStream.streamUrl) {
         const candidate = { ...streamIdentity, ...extStream, subtitles: filterValidSubtitles(extStream.subtitles) };

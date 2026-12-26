@@ -1,11 +1,12 @@
 // @ts-nocheck
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { Menu, X, Search, Home, Film, Tv, PlaySquare, User, LogIn, LogOut, Bell, ShieldAlert, Sparkles, Clapperboard, Loader2, ChevronRight, SlidersHorizontal } from 'lucide-react';
+import { Menu, X, Search, Home, Film, Tv, PlaySquare, User, LogIn, LogOut, Bell, ShieldAlert, Sparkles, Clapperboard, Loader2, SlidersHorizontal } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
-import { api } from '../lib/api';
+import { api, getInstantLocalSuggestions } from '../lib/api';
 import { LiveAnnouncementBanner } from './LiveAnnouncementBanner';
+import { SearchResultDropdown } from './SearchResultDropdown';
 import { buildAnimeDetailRoute } from '../lib/animeNavigation';
 import { isFirebaseAuthConfigured } from '../lib/firebase';
 import {
@@ -260,21 +261,26 @@ export function Navigation() {
 
     const seq = ++headerSearchSeqRef.current;
     const ctrl = new AbortController();
+    const instantHits = getInstantLocalSuggestions(q);
+    if (instantHits.length > 0) {
+      setHeaderSuggestions(instantHits);
+    }
     setHeaderSearching(true);
 
     const timer = setTimeout(() => {
       api.suggestions(q, ctrl.signal)
         .then((items) => {
           if (ctrl.signal.aborted || seq !== headerSearchSeqRef.current) return;
-          setHeaderSuggestions(Array.isArray(items) ? items : []);
+          const nextItems = Array.isArray(items) ? items : [];
+          setHeaderSuggestions(nextItems.length > 0 ? nextItems : instantHits);
           setHeaderSearching(false);
         })
         .catch(() => {
           if (ctrl.signal.aborted || seq !== headerSearchSeqRef.current) return;
-          setHeaderSuggestions([]);
+          setHeaderSuggestions(instantHits);
           setHeaderSearching(false);
         });
-    }, 150);
+    }, 90);
 
     return () => {
       clearTimeout(timer);
@@ -530,89 +536,18 @@ export function Navigation() {
                 </form>
 
                 {headerQuery.trim().length >= 2 && (
-                  <div className="mt-2 bg-[#0b1224] border border-blue-500/25 rounded-xl shadow-2xl overflow-hidden">
-                    <div className="px-3.5 py-2 border-b border-blue-500/15 flex items-center justify-between">
-                      <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Results</span>
-                      {headerSearching && <Loader2 size={12} className="text-[#00d2ff] animate-spin" />}
-                    </div>
-
-                    {headerSearching && headerSuggestions.length === 0 ? (
-                      <div className="py-7 flex flex-col items-center justify-center gap-2 text-xs text-zinc-400">
-                        <Loader2 size={18} className="text-[#00d2ff] animate-spin" />
-                        <span>Searching...</span>
-                      </div>
-                    ) : headerSuggestions.length > 0 ? (
-                      <div className="max-h-72 overflow-y-auto divide-y divide-blue-500/10">
-                        {headerSuggestions.map((item: any, idx: number) => {
-                          const rawType = String(item.format || item.type || 'TV').toUpperCase();
-                          const badgeType = rawType === 'SERIES' ? 'TV' : (['TV', 'MOVIE', 'OVA', 'ONA', 'SPECIAL'].includes(rawType) ? rawType : 'TV');
-                          const hasSub = item.subAvailable === true || item.sub === true || Number(item.subCount) > 0 || Number(item.episodes?.sub) > 0;
-                          const hasDub = Boolean(item.dubAvailable === true || item.dub === true || Number(item.dub_count) > 0 || Number(item.dubCount) > 0 || Number(item.episodes?.dub) > 0);
-                          const trackLabel = hasSub && hasDub ? 'SUB / DUB' : hasDub ? 'DUB' : hasSub ? 'SUB' : '';
-                          const posterSrc = item.poster || (Array.isArray(item.posterCandidates) ? item.posterCandidates[0] : '') || item.image || '';
-                          return (
-                            <button
-                              key={`${item.id}-${idx}`}
-                              type="button"
-                              onClick={() => {
-                                setShowSearchBar(false);
-                                const detailRoute = buildAnimeDetailRoute(item);
-                                navigate(detailRoute.to, { state: detailRoute.state });
-                              }}
-                              className="w-full text-left px-3.5 py-2.5 hover:bg-[#132046] transition-colors flex items-center gap-3 cursor-pointer"
-                            >
-                              <div className="w-8 h-11 rounded-md shrink-0 bg-gradient-to-br from-[#121f45] to-[#081024] border border-blue-500/25 overflow-hidden relative flex items-center justify-center">
-                                <span className="text-[8.5px] font-black uppercase tracking-wider text-blue-300/80">
-                                  {badgeType}
-                                </span>
-                                {posterSrc && (
-                                  <img
-                                    src={posterSrc}
-                                    alt={item.title}
-                                    referrerPolicy="no-referrer"
-                                    decoding="async"
-                                    onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
-                                    className="absolute inset-0 w-full h-full object-cover"
-                                    loading="lazy"
-                                  />
-                                )}
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5 mb-0.5 flex-wrap">
-                                  <span className="text-[9px] bg-[#00d2ff]/15 text-[#00d2ff] font-extrabold px-1.5 py-0.5 rounded uppercase shrink-0">
-                                    {badgeType}
-                                  </span>
-                                  {item.year && (
-                                    <span className="text-[10px] text-zinc-400 font-semibold">{item.year}</span>
-                                  )}
-                                  {trackLabel && (
-                                    <span className="text-[9px] bg-white/10 text-zinc-300 font-bold px-1.5 py-0.5 rounded uppercase">
-                                      {trackLabel}
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="text-sm font-semibold text-white truncate">{item.title}</p>
-                              </div>
-                              <ChevronRight size={14} className="text-zinc-500 shrink-0" />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div className="py-6 text-center text-sm font-semibold text-zinc-400">
-                        No results found
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => handleHeaderSearchSubmit()}
-                      className="w-full py-2.5 px-4 bg-[#0f1a38] hover:bg-[#16254e] border-t border-blue-500/20 text-xs font-black uppercase tracking-wider text-[#00d2ff] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                    >
-                      <span>More results</span>
-                      <ChevronRight size={14} />
-                    </button>
-                  </div>
+                  <SearchResultDropdown
+                    items={headerSuggestions}
+                    loading={headerSearching}
+                    theme="blue"
+                    className="mt-2"
+                    onSelect={(item) => {
+                      setShowSearchBar(false);
+                      const detailRoute = buildAnimeDetailRoute(item);
+                      navigate(detailRoute.to, { state: detailRoute.state });
+                    }}
+                    onMoreResults={() => handleHeaderSearchSubmit()}
+                  />
                 )}
               </div>
             </motion.div>

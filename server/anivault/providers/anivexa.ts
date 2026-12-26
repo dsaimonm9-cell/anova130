@@ -578,6 +578,10 @@ export async function discoverAnivexaServers(params: {
   titles?: string[];
   format?: string | null;
   ep: number;
+  onProgress?: (partial: {
+    provider: string;
+    byCategory: Record<string, AnivexaCategorizedItem[]>;
+  }) => void;
 }): Promise<{
   sub: AnivexaCategorizedItem[];
   englishDub: AnivexaCategorizedItem[];
@@ -624,46 +628,550 @@ export async function discoverAnivexaServers(params: {
 
   const cacheKey = `avx_disc_v5:${alId}:${ep}:${normExpectedFmt}`;
   const cached = getCached<typeof empty>(cacheKey);
-  if (cached && !cached.partial) return cached;
+  if (cached && !cached.partial) {
+    if (params.onProgress && Object.values(cached.byCategory || {}).some((a) => Array.isArray(a) && a.length > 0)) {
+      try {
+        params.onProgress({ provider: 'anivexa:cache', byCategory: cached.byCategory });
+      } catch {}
+    }
+    return cached;
+  }
 
-  // Isolate slower/mixed providers into separate batches so verified providers never block or time out fast multi-language bundles
+  // Isolate slower/mixed providers into separate batches so verified multi-language bundles (reanime, animesalt) unpack immediately
   const providerBatchConfigs: Array<{ providers: string[]; timeoutMs: number }> = [
-    { providers: ['reanime', 'animesalt'], timeoutMs: 6500 },
-    { providers: ['mmani', 'animedunya'], timeoutMs: 6500 },
-    { providers: ['anipm', 'animeheaven'], timeoutMs: 6500 },
-    { providers: ['animegg'], timeoutMs: 6500 },
-    { providers: ['kaa'], timeoutMs: 9000 },
+    { providers: ['reanime', 'animesalt'], timeoutMs: 5200 },
+    { providers: ['mmani', 'animedunya'], timeoutMs: 5200 },
+    { providers: ['anipm', 'animeheaven'], timeoutMs: 5200 },
+    { providers: ['animegg'], timeoutMs: 5200 },
+    { providers: ['kaa'], timeoutMs: 5500 },
   ];
+
+  const byCategory: Record<string, AnivexaCategorizedItem[]> = {
+    sub: [],
+    englishDub: [],
+    hindiDub: [],
+    koreanDub: [],
+    embed: [],
+  };
+  const pushToCat = (catKey: string, item: AnivexaCategorizedItem) => {
+    if (!byCategory[catKey]) byCategory[catKey] = [];
+    if (!byCategory[catKey].some((x) => x.id === item.id)) {
+      byCategory[catKey].push(item);
+    }
+  };
+  const emitPartialCategoryMap = (sourceLabel: string, deltaMap: Record<string, AnivexaCategorizedItem[]>) => {
+    if (!params.onProgress) return;
+    if (!Object.values(deltaMap).some((arr) => arr.length > 0)) return;
+    try {
+      params.onProgress({ provider: sourceLabel, byCategory: deltaMap });
+    } catch {}
+  };
 
   const incompleteProviders = new Set<string>();
   const failedBatches: string[] = [];
-  const runBatchQueries = async (idToQuery: number) => {
-    const detailed = await Promise.all(
-      providerBatchConfigs.map(({ providers, timeoutMs }) =>
-        fetchAnivexaJsonDetailed<any>(`/episodes/${providers.join('/')}/${idToQuery}`, { timeoutMs, ttlSec: 240 })
-          .then((res) => ({ providers, res }))
-      )
-    );
-    const bundles: Record<string, any>[] = [];
-    for (const { providers, res } of detailed) {
-      if (res.ok && res.data && typeof res.data === 'object') {
-        bundles.push(res.data);
-      } else if (res.timedOut || res.failed) {
-        const batchName = providers.join(',');
-        failedBatches.push(batchName);
-        incompleteProviders.add(batchName);
+  const timedOutTasks: string[] = [];
+  let completedTasks = 0;
+  let totalTasks = 0;
+
+  const processBundlesForId = async (idToQuery: number): Promise<{ validBundleCount: number; abortedByIdentity: boolean }> => {
+    const seenProviders = new Set<string>();
+    let validBundleCount = 0;
+    let abortedByIdentity = false;
+
+    const processSingleBundle = async (epBundle: Record<string, any>) => {
+      if (abortedByIdentity) return;
+      const mappings = epBundle?.mappings && typeof epBundle.mappings === 'object' ? epBundle.mappings : null;
+      const mappingAlId = mappings?.id ?? mappings?.aniId;
+      const matchedByAlId = Boolean(
+        mappingAlId !== undefined && mappingAlId !== null && /^\d+$/.test(String(mappingAlId)) && Number(mappingAlId) === idToQuery
+      );
+      if (mappingAlId !== undefined && mappingAlId !== null && /^\d+$/.test(String(mappingAlId)) && Number(mappingAlId) !== idToQuery) {
+        abortedByIdentity = true;
+        return;
       }
-    }
-    return bundles;
+      const matchedByMalId = Boolean(params.malId && mappings?.malId && /^\d+$/.test(String(mappings.malId)) && Number(mappings.malId) === params.malId);
+      if (params.malId && mappings?.malId && Number(mappings.malId) !== params.malId) {
+        abortedByIdentity = true;
+        return;
+      }
+      const mappingFmt = normalizeAnimeFormat(mappings?.format || mappings?.type);
+      if (normExpectedFmt && mappingFmt && normExpectedFmt !== mappingFmt) {
+        if (normExpectedFmt === 'MOVIE' || mappingFmt === 'MOVIE') {
+          abortedByIdentity = true;
+          return;
+        }
+      }
+
+      const mappingTitles = [
+        typeof mappings?.title === 'string' ? mappings.title : '',
+        typeof mappings?.english === 'string' ? mappings.english : '',
+        typeof mappings?.romaji === 'string' ? mappings.romaji : '',
+        typeof mappings?.native === 'string' ? mappings.native : '',
+        ...(Array.isArray(mappings?.synonyms) ? mappings.synonyms.filter((s: any) => typeof s === 'string') : []),
+      ].filter((t) => t && !isPlaceholderAnivexaName(t));
+
+      const expandedTitles = Array.from(
+        new Set([...titleList, ...mappingTitles].filter((t) => t && !isPlaceholderAnivexaName(t)))
+      );
+
+      const parentMatchedByTitle = Boolean(
+        titleList.length > 0 &&
+        mappingTitles.length > 0 &&
+        titleList.some((t) => mappingTitles.some((mt) => titlesMatchStrictly(t, mt, { formatA: normExpectedFmt, formatB: mappingFmt })))
+      );
+
+      if (
+        !matchedByAlId &&
+        !matchedByMalId &&
+        titleList.length > 0 &&
+        mappingTitles.length > 0 &&
+        !parentMatchedByTitle
+      ) {
+        abortedByIdentity = true;
+        return;
+      }
+
+      const blockList: Array<{ provider: string; meta?: any; episodes?: any; error?: any }> = [];
+      if (Array.isArray(epBundle.providers)) {
+        for (const b of epBundle.providers) {
+          const pKey = String(b?.provider || '').trim().toLowerCase();
+          if (pKey && !seenProviders.has(pKey)) {
+            seenProviders.add(pKey);
+            blockList.push({ ...b, provider: pKey });
+          }
+        }
+      }
+      for (const pKey of FAST_ANIVEXA_PROVIDERS) {
+        if (epBundle[pKey] && typeof epBundle[pKey] === 'object' && !seenProviders.has(pKey)) {
+          seenProviders.add(pKey);
+          blockList.push({ provider: pKey, ...epBundle[pKey] });
+        }
+      }
+
+      const batchWatchTasks: Array<Promise<void>> = [];
+      const batchTaskNames: string[] = [];
+      const batchTaskDone = new Set<number>();
+      let batchWatchTimedOut = false;
+      const staticDelta: Record<string, AnivexaCategorizedItem[]> = {};
+      const pushStaticDelta = (catKey: string, item: AnivexaCategorizedItem) => {
+        pushToCat(catKey, item);
+        if (!staticDelta[catKey]) staticDelta[catKey] = [];
+        staticDelta[catKey].push(item);
+      };
+
+      for (const block of blockList) {
+        if (!block || block.error) continue;
+        const prov = String(block.provider || '').trim().toLowerCase();
+        if (!prov || BLOCKED_ANIVEXA_PROVIDERS.has(prov)) continue;
+        if (
+          !verifyAnivexaBlockIdentity(block.meta, {
+            alId: idToQuery,
+            malId: params.malId,
+            titles: expandedTitles,
+            format: params.format,
+            matchedByAniListMapping: matchedByAlId || matchedByMalId,
+          })
+        ) {
+          continue;
+        }
+
+        const blockMetaAl = block.meta?.anilistId ?? block.meta?.aniId;
+        const blockMetaMal = block.meta?.malId;
+        const blockMatchedByCanonicalId = Boolean(
+          (blockMetaAl !== undefined && blockMetaAl !== null && /^\d+$/.test(String(blockMetaAl)) && Number(blockMetaAl) === idToQuery) ||
+          (params.malId && blockMetaMal !== undefined && blockMetaMal !== null && /^\d+$/.test(String(blockMetaMal)) && Number(blockMetaMal) === params.malId)
+        );
+        const parentIdentityProvenForBlock = Boolean(matchedByAlId || matchedByMalId || blockMatchedByCanonicalId || parentMatchedByTitle);
+
+        const epsObj = block.episodes || {};
+        const caps = ANIVEXA_PROVIDER_CAPABILITIES[prov];
+        const audioKeys = Object.keys(epsObj).filter((k) => {
+          if (!Array.isArray(epsObj[k]) || epsObj[k].length === 0) return false;
+          if (caps?.subOnly && k.toLowerCase() === 'dub') return false;
+          return true;
+        });
+
+        for (const audioKey of audioKeys) {
+          const epArr = Array.isArray(epsObj[audioKey]) ? epsObj[audioKey] : [];
+          const matchEp = epArr.find((e: any) => Number(e?.number ?? e?.ep) === ep && typeof e?.id === 'string' && e.id.trim());
+          if (!matchEp) continue;
+          const epFmt = normalizeAnimeFormat(matchEp?.format || matchEp?.type);
+          if (normExpectedFmt && epFmt && epFmt !== normExpectedFmt && (normExpectedFmt === 'MOVIE' || epFmt === 'MOVIE')) {
+            continue;
+          }
+
+          const watchPath = normalizeWatchPath(matchEp.id, prov, idToQuery, audioKey);
+          const episodeIdentityProven = Boolean(
+            parentIdentityProvenForBlock && idToQuery > 0 && Number(matchEp.number ?? matchEp.ep) === ep
+          );
+          setCached(
+            `avx_watchpath:${prov}:${alId}:${audioKey}:${ep}`,
+            {
+              watchPath,
+              mappingTitles: expandedTitles,
+              parentIdentityProven: episodeIdentityProven,
+              alId: idToQuery,
+              format: params.format || mappingFmt || null,
+            },
+            180
+          );
+
+          if (caps?.supportsDirectStreamEndpoint && (prov === 'reanime' || prov === 'animesalt')) {
+            const epSlug = String(matchEp.id).split('/').pop() || '';
+            const audioMode = audioKey.toLowerCase() === 'sub' ? 'sub' : 'dub';
+            const directTaskIdx = batchTaskNames.length;
+            batchTaskNames.push(`${prov}:direct:${audioKey}`);
+            totalTasks++;
+            batchWatchTasks.push(
+              (async () => {
+                const directDelta: Record<string, AnivexaCategorizedItem[]> = {};
+                const directM3u = await fetchAnivexaDirectM3u8Stream({
+                  provider: prov,
+                  anilistId: alId,
+                  episodeSlug: epSlug,
+                  ep,
+                  audio: audioMode,
+                }).catch((err: any) => {
+                  if (!batchWatchTimedOut) incompleteProviders.add(`${prov}:direct`);
+                  return { ok: false, playlistUrl: '', audioTracks: [] as any[], error: err?.message || 'error' };
+                });
+                if (batchWatchTimedOut) return;
+                batchTaskDone.add(directTaskIdx);
+                completedTasks++;
+                if (!directM3u.ok && /timed?\s*out|abort|network/i.test(String((directM3u as any).error || ''))) {
+                  incompleteProviders.add(`${prov}:direct`);
+                }
+                if (directM3u.ok && directM3u.audioTracks.length > 0) {
+                  const langsSeen = new Set<string>();
+                  for (const tr of directM3u.audioTracks) {
+                    const det = detectLanguageFromSignals(
+                      { audioLang: tr.lang, audioLabel: tr.name, lang: tr.lang, name: tr.name },
+                      { defaultType: audioMode }
+                    );
+                    if (!det.lang || langsSeen.has(det.lang)) continue;
+                    langsSeen.add(det.lang);
+                    if (batchWatchTimedOut) return;
+                    const directItem: AnivexaCategorizedItem = {
+                      id: `anivexa-direct-${prov}-${audioMode}-${det.lang}`,
+                      name: `${PROVIDER_DISPLAY_LABELS[prov] || prov} Direct (${det.shortLabel})`,
+                      category: det.category,
+                      provider: `anivexa:${prov}:${audioKey}:${ep}:${det.lang}`,
+                      railwaySource: 'external',
+                      type: det.type,
+                      lang: det.lang,
+                      playbackType: 'hls',
+                      isAv: true,
+                      status: 'ready',
+                      tag: 'Direct Master HLS',
+                      streamUrl: buildLocalHlsProxyUrl(directM3u.playlistUrl, '', det.lang),
+                      audioLang: tr.lang || undefined,
+                      audioLabel: tr.name || undefined,
+                      detectedLanguage: det.lang,
+                    };
+                    pushToCat(det.category, directItem);
+                    if (!directDelta[det.category]) directDelta[det.category] = [];
+                    directDelta[det.category].push(directItem);
+                  }
+                  if (langsSeen.size >= 2 && !batchWatchTimedOut) {
+                    const arrLangs = Array.from(langsSeen);
+                    const multiItem: AnivexaCategorizedItem = {
+                      id: `anivexa-direct-${prov}-${audioMode}-multi`,
+                      name: `${PROVIDER_DISPLAY_LABELS[prov] || prov} Multi-Audio (${langsSeen.size} Tracks)`,
+                      category: 'multiAudio',
+                      provider: `anivexa:${prov}:${audioKey}:${ep}:multi`,
+                      railwaySource: 'external',
+                      type: 'dub',
+                      lang: 'multi',
+                      playbackType: 'hls',
+                      isAv: true,
+                      status: 'ready',
+                      tag: `${arrLangs.length} Tracks HLS`,
+                      streamUrl: buildLocalHlsProxyUrl(directM3u.playlistUrl, '', arrLangs[0]),
+                      audioLanguages: arrLangs,
+                      isMultiAudio: true,
+                    };
+                    pushToCat('multiAudio', multiItem);
+                    if (!directDelta.multiAudio) directDelta.multiAudio = [];
+                    directDelta.multiAudio.push(multiItem);
+                  }
+                  emitPartialCategoryMap(`anivexa:${prov}:direct`, directDelta);
+                }
+              })()
+            );
+          }
+
+          const shouldUnpackWatch =
+            prov === 'reanime' ||
+            prov === 'animesalt' ||
+            prov === 'animedunya' ||
+            prov === 'anipm' ||
+            prov === 'animegg' ||
+            prov === 'animeheaven' ||
+            /^(multi|all|hindi|indian|bangla|bengali|tamil|telugu|malayalam|kannada|korean|regional|dub)$/i.test(audioKey);
+
+          if (shouldUnpackWatch) {
+            const watchTaskIdx = batchTaskNames.length;
+            batchTaskNames.push(`${prov}:watch:${audioKey}`);
+            totalTasks++;
+            const watchTimeoutMs = prov === 'reanime' || prov === 'animesalt' ? 5200 : 4500;
+            batchWatchTasks.push(
+              (async () => {
+                const watchRes = await fetchAnivexaJsonDetailed<any>(watchPath, { timeoutMs: watchTimeoutMs, ttlSec: 180 });
+                if (batchWatchTimedOut) return;
+                batchTaskDone.add(watchTaskIdx);
+                completedTasks++;
+                if (!watchRes.ok && (watchRes.timedOut || watchRes.failed)) {
+                  incompleteProviders.add(`${prov}:watch:${audioKey}`);
+                }
+                const watchData = watchRes.data;
+                if (
+                  !watchData ||
+                  !verifyAnivexaWatchPayload(watchData, {
+                    alId: idToQuery,
+                    malId: params.malId,
+                    ep,
+                    titles: expandedTitles,
+                    format: params.format,
+                    trustedMapping: episodeIdentityProven,
+                  })
+                ) {
+                  return;
+                }
+                const streams: any[] = Array.isArray(watchData.streams) ? watchData.streams : [];
+                if (streams.length === 0 && watchData.stream_url) {
+                  streams.push({
+                    url: watchData.stream_url,
+                    type: String(watchData.stream_url).includes('.mp4') ? 'mp4' : 'hls',
+                    server: watchData.server,
+                  });
+                }
+                const hlsPerM3u8 = new Map<string, { langs: Set<string>; idx: number; st: any; info: any; cleanBase: string }>();
+                const taskDelta: Record<string, AnivexaCategorizedItem[]> = {};
+                const pushTaskItem = (catKey: string, entry: AnivexaCategorizedItem) => {
+                  pushToCat(catKey, entry);
+                  if (!taskDelta[catKey]) taskDelta[catKey] = [];
+                  taskDelta[catKey].push(entry);
+                };
+
+                streams.forEach((st, idx) => {
+                  if (batchWatchTimedOut) return;
+                  const lang = classifyAnivexaStreamLanguage(st, audioKey);
+                  const spec = getSpecForLangOrCategory(lang);
+                  const info = buildProxiedStreamInfo(st, watchData, prov, lang);
+                  if (!info) return;
+
+                  const rawServer = st?.server || st?.name || st?.label;
+                  const hasKnownLangDisplay =
+                    Boolean(spec.shortLabel) &&
+                    spec.lang !== 'unknown' &&
+                    !/^unknown$/i.test(spec.shortLabel.trim());
+                  const langDisplay = hasKnownLangDisplay ? spec.shortLabel : '';
+                  const cleanName = sanitizeAnivexaServerLabel(rawServer, prov, langDisplay);
+                  const langCat = spec.category;
+                  const primaryCat = info.playbackMode === 'iframe' ? 'embed' : langCat;
+                  const itemId = `anivexa-${prov}-${audioKey}-${lang}-${idx}-${info.playbackMode}`;
+                  const entry: AnivexaCategorizedItem = {
+                    ...pickOriginalAudioMeta(st),
+                    id: itemId,
+                    name: cleanName,
+                    category: primaryCat,
+                    provider: `anivexa:${prov}:${audioKey}:${ep}:${lang}:${idx}`,
+                    railwaySource: 'external',
+                    type: spec.type,
+                    lang,
+                    playbackType: info.playbackMode,
+                    isAv: info.playbackMode !== 'iframe',
+                    status: 'ready',
+                    tag:
+                      info.playbackMode === 'iframe'
+                        ? (langDisplay ? `${langDisplay} Embed` : 'Embed')
+                        : st?.quality
+                        ? `${info.playbackMode.toUpperCase()} ${st.quality}`
+                        : info.playbackMode.toUpperCase(),
+                    embedUrl: info.embedUrl,
+                    streamUrl: info.streamUrl,
+                    downloadUrl: info.downloads[0]?.url || null,
+                    downloads: info.downloads.length > 0 ? info.downloads : undefined,
+                    detectedLanguage: lang,
+                  };
+
+                  if (info.playbackMode === 'iframe') {
+                    pushTaskItem('embed', entry);
+                    pushTaskItem(langCat, {
+                      ...entry,
+                      id: `anivexa-${prov}-${audioKey}-${lang}-emb-${idx}`,
+                      category: langCat,
+                    });
+                  } else {
+                    pushTaskItem(langCat, entry);
+                    if (info.playbackMode === 'hls' && info.m3u8) {
+                      const key = info.m3u8.split('#')[0];
+                      const grp = hlsPerM3u8.get(key) || {
+                        langs: new Set<string>(),
+                        idx,
+                        st,
+                        info,
+                        cleanBase: sanitizeAnivexaServerLabel(rawServer, prov, null),
+                      };
+                      const extraTracks = Array.isArray(st?.audioTracks)
+                        ? st.audioTracks
+                        : Array.isArray(st?.audioLanguages)
+                        ? st.audioLanguages
+                        : Array.isArray(st?.languages)
+                        ? st.languages
+                        : [];
+                      if (lang && lang !== 'multi' && lang !== 'unknown') grp.langs.add(lang);
+                      for (const tr of extraTracks) {
+                        const trLang = detectLanguageFromSignals(
+                          typeof tr === 'string' ? { lang: tr, name: tr } : tr,
+                          { defaultType: 'dub' }
+                        ).lang;
+                        if (trLang && trLang !== 'multi' && trLang !== 'unknown') grp.langs.add(trLang);
+                      }
+                      hlsPerM3u8.set(key, grp);
+                    }
+                  }
+                });
+
+                for (const [, grp] of hlsPerM3u8.entries()) {
+                  if (batchWatchTimedOut) return;
+                  if (grp.langs.size >= 2) {
+                    const multiId = `anivexa-${prov}-${audioKey}-multi-${grp.idx}-hls`;
+                    const multiInfo = buildProxiedStreamInfo(grp.st, watchData, prov, 'multi');
+                    if (multiInfo) {
+                      pushTaskItem('multiAudio', {
+                        id: multiId,
+                        name: `${grp.cleanBase} Multi-Audio (${grp.langs.size} Tracks)`,
+                        category: 'multiAudio',
+                        provider: `anivexa:${prov}:${audioKey}:${ep}:multi:${grp.idx}`,
+                        railwaySource: 'external',
+                        type: 'dub',
+                        lang: 'multi',
+                        playbackType: 'hls',
+                        isAv: true,
+                        status: 'ready',
+                        tag: `${grp.langs.size} Tracks HLS`,
+                        embedUrl: multiInfo.embedUrl,
+                        streamUrl: multiInfo.streamUrl,
+                        downloadUrl: multiInfo.downloads[0]?.url || null,
+                        downloads: multiInfo.downloads.length > 0 ? multiInfo.downloads : undefined,
+                        audioLanguages: Array.from(grp.langs),
+                        isMultiAudio: true,
+                      });
+                    }
+                  }
+                }
+                emitPartialCategoryMap(`anivexa:${prov}:watch:${audioKey}`, taskDelta);
+              })()
+            );
+            continue;
+          }
+
+          const detected = detectLanguageFromSignals(
+            {
+              category: audioKey,
+              audioLanguage: matchEp.audioLanguage || epsObj.audioLanguage,
+              audioLang: matchEp.audioLang || epsObj.audioLang,
+              audioLabel: matchEp.audioLabel || epsObj.audioLabel,
+              detectedLanguage: matchEp.detectedLanguage,
+              audioTrack: matchEp.audioTrack,
+              lang: matchEp.lang || matchEp.language || matchEp.languageCode || epsObj.lang,
+              dub: matchEp.dub,
+              audio: matchEp.audio || matchEp.audioType,
+              audioLanguages: matchEp.audioLanguages || epsObj.audioLanguages,
+              isMultiAudio: matchEp.isMultiAudio || matchEp.multilingual,
+              locale: matchEp.locale,
+              version: matchEp.version,
+              isDub: matchEp.isDub,
+              title: matchEp.title,
+            },
+            { defaultType: audioKey.toLowerCase() === 'sub' ? 'sub' : 'dub' }
+          );
+          const spec = getSpecForLangOrCategory(detected.lang);
+          const baseDisplay = PROVIDER_DISPLAY_LABELS[prov] || sanitizeAnivexaServerLabel(prov, prov);
+          const isSub = spec.type === 'sub';
+          const hasKnownLabel =
+            Boolean(spec.shortLabel) &&
+            spec.lang !== 'unknown' &&
+            !/^unknown$/i.test(spec.shortLabel.trim());
+          const item: AnivexaCategorizedItem = {
+            ...pickOriginalAudioMeta(matchEp),
+            id: `anivexa-${prov}-${audioKey}-${spec.lang}`,
+            name: isSub || !hasKnownLabel ? baseDisplay : `${baseDisplay} (${spec.shortLabel})`,
+            category: spec.category,
+            provider: `anivexa:${prov}:${audioKey}:${ep}:${spec.lang}`,
+            railwaySource: 'external',
+            type: spec.type,
+            lang: spec.lang,
+            playbackType: prov === 'animegg' || prov === 'animeheaven' ? 'mp4' : 'hls',
+            isAv: true,
+            status: 'ready',
+            tag: prov === 'animegg' || prov === 'animeheaven' ? 'MP4' : 'Backup HLS',
+            detectedLanguage: spec.lang,
+          };
+          pushStaticDelta(spec.category, item);
+        }
+      }
+
+      emitPartialCategoryMap('anivexa:bundle', staticDelta);
+
+      if (batchWatchTasks.length > 0) {
+        let batchAllSettled = false;
+        let batchWatchTimer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          Promise.allSettled(batchWatchTasks).then(() => {
+            batchAllSettled = true;
+          }),
+          new Promise<void>((resolve) => {
+            batchWatchTimer = setTimeout(() => {
+              batchWatchTimedOut = true;
+              resolve();
+            }, 5800);
+          }),
+        ]).finally(() => {
+          if (batchWatchTimer) clearTimeout(batchWatchTimer);
+        });
+        if (!batchAllSettled) {
+          batchTaskNames.forEach((tName, idx) => {
+            if (!batchTaskDone.has(idx)) {
+              timedOutTasks.push(tName);
+              incompleteProviders.add(`watch_timeout:${tName}`);
+            }
+          });
+          incompleteProviders.add('watch_tasks_timeout');
+        }
+      }
+    };
+
+    // Launch every batch in parallel and immediately unpack/stream each batch's watch & direct tasks as it finishes
+    await Promise.all(
+      providerBatchConfigs.map(async ({ providers, timeoutMs }) => {
+        const res = await fetchAnivexaJsonDetailed<any>(`/episodes/${providers.join('/')}/${idToQuery}`, { timeoutMs, ttlSec: 240 });
+        if (res.ok && res.data && typeof res.data === 'object') {
+          validBundleCount++;
+          await processSingleBundle(res.data);
+        } else if (res.timedOut || res.failed) {
+          const batchName = providers.join(',');
+          failedBatches.push(batchName);
+          incompleteProviders.add(batchName);
+        }
+      })
+    );
+
+    return { validBundleCount, abortedByIdentity };
   };
 
   let targetAlId = alId;
-  let validBundles = await runBatchQueries(targetAlId);
+  let passResult = await processBundlesForId(targetAlId);
+
+  if (passResult.abortedByIdentity) {
+    return empty;
+  }
 
   // If direct AniList ID returned no valid bundles, locate strict title-verified AniList ID via API 1 /api/search (API 2 has no /search route)
-  if (validBundles.length === 0 && cleanTitleList.length > 0) {
+  if (passResult.validBundleCount === 0 && cleanTitleList.length > 0) {
     const searchRes = await fetchAniVaultApiJson<any>(`/api/search?q=${encodeURIComponent(cleanTitleList[0])}&limit=10`, {
-      timeoutMs: 3600,
+      timeoutMs: 3200,
     });
     const rawSearch = searchRes.data;
     const candidates: any[] = Array.isArray(rawSearch?.results)
@@ -690,473 +1198,9 @@ export async function discoverAnivexaServers(params: {
       targetAlId = altAlId;
       incompleteProviders.clear();
       failedBatches.length = 0;
-      validBundles = await runBatchQueries(targetAlId);
-    }
-  }
-
-  if (validBundles.length === 0) {
-    return {
-      ...empty,
-      partial: incompleteProviders.size > 0 || failedBatches.length > 0,
-      incompleteProviders: Array.from(incompleteProviders),
-      diagnostics: {
-        failedBatches,
-        timedOutTasks: [],
-        completedTasks: 0,
-        totalTasks: 0,
-        elapsedMs: Date.now() - discStart,
-      },
-    };
-  }
-
-  const primaryMappingsBundle = validBundles.find((b) => b.mappings && typeof b.mappings === 'object') || validBundles[0];
-  const mappings = primaryMappingsBundle.mappings && typeof primaryMappingsBundle.mappings === 'object' ? primaryMappingsBundle.mappings : null;
-  const mappingAlId = mappings?.id ?? mappings?.aniId;
-  const matchedByAlId = Boolean(mappingAlId !== undefined && mappingAlId !== null && /^\d+$/.test(String(mappingAlId)) && Number(mappingAlId) === targetAlId);
-  if (mappingAlId !== undefined && mappingAlId !== null && /^\d+$/.test(String(mappingAlId)) && Number(mappingAlId) !== targetAlId) {
-    return empty;
-  }
-  const matchedByMalId = Boolean(params.malId && mappings?.malId && /^\d+$/.test(String(mappings.malId)) && Number(mappings.malId) === params.malId);
-  if (params.malId && mappings?.malId && Number(mappings.malId) !== params.malId) {
-    return empty;
-  }
-  const mappingFmt = normalizeAnimeFormat(mappings?.format || mappings?.type);
-  if (normExpectedFmt && mappingFmt && normExpectedFmt !== mappingFmt) {
-    if (normExpectedFmt === 'MOVIE' || mappingFmt === 'MOVIE') return empty;
-  }
-
-  const mappingTitles = [
-    typeof mappings?.title === 'string' ? mappings.title : '',
-    typeof mappings?.english === 'string' ? mappings.english : '',
-    typeof mappings?.romaji === 'string' ? mappings.romaji : '',
-    typeof mappings?.native === 'string' ? mappings.native : '',
-    ...(Array.isArray(mappings?.synonyms) ? mappings.synonyms.filter((s: any) => typeof s === 'string') : []),
-  ].filter((t) => t && !isPlaceholderAnivexaName(t));
-
-  const expandedTitles = Array.from(
-    new Set([...titleList, ...mappingTitles].filter((t) => t && !isPlaceholderAnivexaName(t)))
-  );
-
-  const parentMatchedByTitle = Boolean(
-    titleList.length > 0 &&
-    mappingTitles.length > 0 &&
-    titleList.some((t) => mappingTitles.some((mt) => titlesMatchStrictly(t, mt, { formatA: normExpectedFmt, formatB: mappingFmt })))
-  );
-
-  // Preserve valid AniList/MAL ID match even when the caller and provider use different script/language titles;
-  // only enforce strict title match when neither ID was confirmed in mappings.
-  if (
-    !matchedByAlId &&
-    !matchedByMalId &&
-    titleList.length > 0 &&
-    mappingTitles.length > 0 &&
-    !parentMatchedByTitle
-  ) {
-    return empty;
-  }
-
-  const blockMap = new Map<string, { provider: string; meta?: any; episodes?: any; error?: any }>();
-  for (const epBundle of validBundles) {
-    if (Array.isArray(epBundle.providers)) {
-      for (const b of epBundle.providers) {
-        const pKey = String(b?.provider || '').trim().toLowerCase();
-        if (pKey && !blockMap.has(pKey)) blockMap.set(pKey, { ...b, provider: pKey });
-      }
-    }
-    for (const pKey of FAST_ANIVEXA_PROVIDERS) {
-      if (epBundle[pKey] && typeof epBundle[pKey] === 'object' && !blockMap.has(pKey)) {
-        blockMap.set(pKey, { provider: pKey, ...epBundle[pKey] });
-      }
-    }
-  }
-  const providerBlocks = Array.from(blockMap.values());
-
-  const byCategory: Record<string, AnivexaCategorizedItem[]> = {
-    sub: [],
-    englishDub: [],
-    hindiDub: [],
-    koreanDub: [],
-    embed: [],
-  };
-  const pushToCat = (catKey: string, item: AnivexaCategorizedItem) => {
-    if (!byCategory[catKey]) byCategory[catKey] = [];
-    if (!byCategory[catKey].some((x) => x.id === item.id)) {
-      byCategory[catKey].push(item);
-    }
-  };
-
-  let unpackTimedOut = false;
-  const multiLangWatchTasks: Array<Promise<void>> = [];
-  const taskNames: string[] = [];
-  const taskDone = new Set<number>();
-  let completedTasks = 0;
-
-  for (const block of providerBlocks) {
-    if (!block || block.error) continue;
-    const prov = String(block.provider || '').trim().toLowerCase();
-    if (!prov || BLOCKED_ANIVEXA_PROVIDERS.has(prov)) continue;
-    if (
-      !verifyAnivexaBlockIdentity(block.meta, {
-        alId: targetAlId,
-        malId: params.malId,
-        titles: expandedTitles,
-        format: params.format,
-        matchedByAniListMapping: matchedByAlId || matchedByMalId,
-      })
-    ) {
-      continue;
-    }
-
-    const blockMetaAl = block.meta?.anilistId ?? block.meta?.aniId;
-    const blockMetaMal = block.meta?.malId;
-    const blockMatchedByCanonicalId = Boolean(
-      (blockMetaAl !== undefined && blockMetaAl !== null && /^\d+$/.test(String(blockMetaAl)) && Number(blockMetaAl) === targetAlId) ||
-      (params.malId && blockMetaMal !== undefined && blockMetaMal !== null && /^\d+$/.test(String(blockMetaMal)) && Number(blockMetaMal) === params.malId)
-    );
-    const parentIdentityProvenForBlock = Boolean(matchedByAlId || matchedByMalId || blockMatchedByCanonicalId || parentMatchedByTitle);
-
-    const epsObj = block.episodes || {};
-    const caps = ANIVEXA_PROVIDER_CAPABILITIES[prov];
-    const audioKeys = Object.keys(epsObj).filter((k) => {
-      if (!Array.isArray(epsObj[k]) || epsObj[k].length === 0) return false;
-      if (caps?.subOnly && k.toLowerCase() === 'dub') return false;
-      return true;
-    });
-    for (const audioKey of audioKeys) {
-      const epArr = Array.isArray(epsObj[audioKey]) ? epsObj[audioKey] : [];
-      const matchEp = epArr.find((e: any) => Number(e?.number ?? e?.ep) === ep && typeof e?.id === 'string' && e.id.trim());
-      if (!matchEp) continue;
-      const epFmt = normalizeAnimeFormat(matchEp?.format || matchEp?.type);
-      if (normExpectedFmt && epFmt && epFmt !== normExpectedFmt && (normExpectedFmt === 'MOVIE' || epFmt === 'MOVIE')) {
-        continue;
-      }
-
-      const watchPath = normalizeWatchPath(matchEp.id, prov, targetAlId, audioKey);
-      const episodeIdentityProven = Boolean(
-        parentIdentityProvenForBlock && targetAlId > 0 && Number(matchEp.number ?? matchEp.ep) === ep
-      );
-      // Remember valid watchPath in cache alongside provenance so explicit resolve never trusts unverified mappings
-      setCached(
-        `avx_watchpath:${prov}:${alId}:${audioKey}:${ep}`,
-        {
-          watchPath,
-          mappingTitles: expandedTitles,
-          parentIdentityProven: episodeIdentityProven,
-          alId: targetAlId,
-          format: params.format || mappingFmt || null,
-        },
-        180
-      );
-
-      // Probe raw #EXTM3U multi-audio tracks on ReAnime/AnimeSalt direct endpoints so all real audio tracks surface cleanly
-      if (caps?.supportsDirectStreamEndpoint && (prov === 'reanime' || prov === 'animesalt')) {
-        const epSlug = String(matchEp.id).split('/').pop() || '';
-        const audioMode = audioKey.toLowerCase() === 'sub' ? 'sub' : 'dub';
-        const directTaskIdx = taskNames.length;
-        taskNames.push(`${prov}:direct:${audioKey}`);
-        multiLangWatchTasks.push(
-          (async () => {
-            const directM3u = await fetchAnivexaDirectM3u8Stream({
-              provider: prov,
-              anilistId: alId,
-              episodeSlug: epSlug,
-              ep,
-              audio: audioMode,
-            }).catch((err: any) => {
-              if (!unpackTimedOut) incompleteProviders.add(`${prov}:direct`);
-              return { ok: false, playlistUrl: '', audioTracks: [] as any[], error: err?.message || 'error' };
-            });
-            if (unpackTimedOut) return;
-            taskDone.add(directTaskIdx);
-            completedTasks++;
-            if (!directM3u.ok && /timed?\s*out|abort|network/i.test(String((directM3u as any).error || ''))) {
-              incompleteProviders.add(`${prov}:direct`);
-            }
-            if (directM3u.ok && directM3u.audioTracks.length > 0) {
-              const langsSeen = new Set<string>();
-              for (const tr of directM3u.audioTracks) {
-                const det = detectLanguageFromSignals(
-                  { audioLang: tr.lang, audioLabel: tr.name, lang: tr.lang, name: tr.name },
-                  { defaultType: audioMode }
-                );
-                if (!det.lang || langsSeen.has(det.lang)) continue;
-                langsSeen.add(det.lang);
-                if (unpackTimedOut) return;
-                pushToCat(det.category, {
-                  id: `anivexa-direct-${prov}-${audioMode}-${det.lang}`,
-                  name: `${PROVIDER_DISPLAY_LABELS[prov] || prov} Direct (${det.shortLabel})`,
-                  category: det.category,
-                  provider: `anivexa:${prov}:${audioKey}:${ep}:${det.lang}`,
-                  railwaySource: 'external',
-                  type: det.type,
-                  lang: det.lang,
-                  playbackType: 'hls',
-                  isAv: true,
-                  status: 'ready',
-                  tag: 'Direct Master HLS',
-                  streamUrl: buildLocalHlsProxyUrl(directM3u.playlistUrl, '', det.lang),
-                  audioLang: tr.lang || undefined,
-                  audioLabel: tr.name || undefined,
-                  detectedLanguage: det.lang,
-                });
-              }
-              if (langsSeen.size >= 2 && !unpackTimedOut) {
-                const arrLangs = Array.from(langsSeen);
-                pushToCat('multiAudio', {
-                  id: `anivexa-direct-${prov}-${audioMode}-multi`,
-                  name: `${PROVIDER_DISPLAY_LABELS[prov] || prov} Multi-Audio (${langsSeen.size} Tracks)`,
-                  category: 'multiAudio',
-                  provider: `anivexa:${prov}:${audioKey}:${ep}:multi`,
-                  railwaySource: 'external',
-                  type: 'dub',
-                  lang: 'multi',
-                  playbackType: 'hls',
-                  isAv: true,
-                  status: 'ready',
-                  tag: `${arrLangs.length} Tracks HLS`,
-                  streamUrl: buildLocalHlsProxyUrl(directM3u.playlistUrl, '', arrLangs[0]),
-                  audioLanguages: arrLangs,
-                  isMultiAudio: true,
-                });
-              }
-            }
-          })()
-        );
-      }
-
-      // Unpack watch streams for multi-language buckets, regional dubs, and mixed/metadata-rich providers
-      const shouldUnpackWatch =
-        prov === 'reanime' ||
-        prov === 'animesalt' ||
-        prov === 'animedunya' ||
-        prov === 'anipm' ||
-        prov === 'animegg' ||
-        prov === 'animeheaven' ||
-        /^(multi|all|hindi|indian|bangla|bengali|tamil|telugu|malayalam|kannada|korean|regional|dub)$/i.test(audioKey);
-
-      if (shouldUnpackWatch) {
-        const watchTaskIdx = taskNames.length;
-        taskNames.push(`${prov}:watch:${audioKey}`);
-        multiLangWatchTasks.push(
-          (async () => {
-            const watchRes = await fetchAnivexaJsonDetailed<any>(watchPath, { timeoutMs: 6200, ttlSec: 180 });
-            if (unpackTimedOut) return;
-            taskDone.add(watchTaskIdx);
-            completedTasks++;
-            if (!watchRes.ok && (watchRes.timedOut || watchRes.failed)) {
-              incompleteProviders.add(`${prov}:watch:${audioKey}`);
-            }
-            const watchData = watchRes.data;
-            if (
-              !watchData ||
-              !verifyAnivexaWatchPayload(watchData, {
-                alId: targetAlId,
-                malId: params.malId,
-                ep,
-                titles: expandedTitles,
-                format: params.format,
-                trustedMapping: episodeIdentityProven,
-              })
-            ) {
-              return;
-            }
-            const streams: any[] = Array.isArray(watchData.streams) ? watchData.streams : [];
-            if (streams.length === 0 && watchData.stream_url) {
-              streams.push({
-                url: watchData.stream_url,
-                type: String(watchData.stream_url).includes('.mp4') ? 'mp4' : 'hls',
-                server: watchData.server,
-              });
-            }
-            const hlsPerM3u8 = new Map<string, { langs: Set<string>; idx: number; st: any; info: any; cleanBase: string }>();
-
-            streams.forEach((st, idx) => {
-              if (unpackTimedOut) return;
-              const lang = classifyAnivexaStreamLanguage(st, audioKey);
-              const spec = getSpecForLangOrCategory(lang);
-              const info = buildProxiedStreamInfo(st, watchData, prov, lang);
-              if (!info) return;
-
-              const rawServer = st?.server || st?.name || st?.label;
-              const hasKnownLangDisplay =
-                Boolean(spec.shortLabel) &&
-                spec.lang !== 'unknown' &&
-                !/^unknown$/i.test(spec.shortLabel.trim());
-              const langDisplay = hasKnownLangDisplay ? spec.shortLabel : '';
-              const cleanName = sanitizeAnivexaServerLabel(rawServer, prov, langDisplay);
-              const langCat = spec.category;
-              const primaryCat = info.playbackMode === 'iframe' ? 'embed' : langCat;
-              const itemId = `anivexa-${prov}-${audioKey}-${lang}-${idx}-${info.playbackMode}`;
-              const entry: AnivexaCategorizedItem = {
-                ...pickOriginalAudioMeta(st),
-                id: itemId,
-                name: cleanName,
-                category: primaryCat,
-                provider: `anivexa:${prov}:${audioKey}:${ep}:${lang}:${idx}`,
-                railwaySource: 'external',
-                type: spec.type,
-                lang,
-                playbackType: info.playbackMode,
-                isAv: info.playbackMode !== 'iframe',
-                status: 'ready',
-                tag:
-                  info.playbackMode === 'iframe'
-                    ? (langDisplay ? `${langDisplay} Embed` : 'Embed')
-                    : st?.quality
-                    ? `${info.playbackMode.toUpperCase()} ${st.quality}`
-                    : info.playbackMode.toUpperCase(),
-                embedUrl: info.embedUrl,
-                streamUrl: info.streamUrl,
-                downloadUrl: info.downloads[0]?.url || null,
-                downloads: info.downloads.length > 0 ? info.downloads : undefined,
-                detectedLanguage: lang,
-              };
-
-              if (info.playbackMode === 'iframe') {
-                pushToCat('embed', entry);
-                // Also expose in the specific language bucket so any dub with an embed is discoverable cleanly
-                pushToCat(langCat, {
-                  ...entry,
-                  id: `anivexa-${prov}-${audioKey}-${lang}-emb-${idx}`,
-                  category: langCat,
-                });
-              } else {
-                pushToCat(langCat, entry);
-                if (info.playbackMode === 'hls' && info.m3u8) {
-                  const key = info.m3u8.split('#')[0];
-                  const grp = hlsPerM3u8.get(key) || {
-                    langs: new Set<string>(),
-                    idx,
-                    st,
-                    info,
-                    cleanBase: sanitizeAnivexaServerLabel(rawServer, prov, null),
-                  };
-                  const extraTracks = Array.isArray(st?.audioTracks)
-                    ? st.audioTracks
-                    : Array.isArray(st?.audioLanguages)
-                    ? st.audioLanguages
-                    : Array.isArray(st?.languages)
-                    ? st.languages
-                    : [];
-                  if (lang && lang !== 'multi' && lang !== 'unknown') grp.langs.add(lang);
-                  for (const tr of extraTracks) {
-                    const trLang = detectLanguageFromSignals(
-                      typeof tr === 'string' ? { lang: tr, name: tr } : tr,
-                      { defaultType: 'dub' }
-                    ).lang;
-                    if (trLang && trLang !== 'multi' && trLang !== 'unknown') grp.langs.add(trLang);
-                  }
-                  hlsPerM3u8.set(key, grp);
-                }
-              }
-            });
-
-            // Expose a Multi-Audio HLS card when a single HLS master playlist carries >= 2 languages
-            for (const [, grp] of hlsPerM3u8.entries()) {
-              if (unpackTimedOut) return;
-              if (grp.langs.size >= 2) {
-                const multiId = `anivexa-${prov}-${audioKey}-multi-${grp.idx}-hls`;
-                const multiInfo = buildProxiedStreamInfo(grp.st, watchData, prov, 'multi');
-                if (multiInfo) {
-                  pushToCat('multiAudio', {
-                    id: multiId,
-                    name: `${grp.cleanBase} Multi-Audio (${grp.langs.size} Tracks)`,
-                    category: 'multiAudio',
-                    provider: `anivexa:${prov}:${audioKey}:${ep}:multi:${grp.idx}`,
-                    railwaySource: 'external',
-                    type: 'dub',
-                    lang: 'multi',
-                    playbackType: 'hls',
-                    isAv: true,
-                    status: 'ready',
-                    tag: `${grp.langs.size} Tracks HLS`,
-                    embedUrl: multiInfo.embedUrl,
-                    streamUrl: multiInfo.streamUrl,
-                    downloadUrl: multiInfo.downloads[0]?.url || null,
-                    downloads: multiInfo.downloads.length > 0 ? multiInfo.downloads : undefined,
-                    audioLanguages: Array.from(grp.langs),
-                    isMultiAudio: true,
-                  });
-                }
-              }
-            }
-          })()
-        );
-        continue;
-      }
-
-      const detected = detectLanguageFromSignals(
-        {
-          category: audioKey,
-          audioLanguage: matchEp.audioLanguage || epsObj.audioLanguage,
-          audioLang: matchEp.audioLang || epsObj.audioLang,
-          audioLabel: matchEp.audioLabel || epsObj.audioLabel,
-          detectedLanguage: matchEp.detectedLanguage,
-          audioTrack: matchEp.audioTrack,
-          lang: matchEp.lang || matchEp.language || matchEp.languageCode || epsObj.lang,
-          dub: matchEp.dub,
-          audio: matchEp.audio || matchEp.audioType,
-          audioLanguages: matchEp.audioLanguages || epsObj.audioLanguages,
-          isMultiAudio: matchEp.isMultiAudio || matchEp.multilingual,
-          locale: matchEp.locale,
-          version: matchEp.version,
-          isDub: matchEp.isDub,
-          title: matchEp.title,
-        },
-        { defaultType: audioKey.toLowerCase() === 'sub' ? 'sub' : 'dub' }
-      );
-      const spec = getSpecForLangOrCategory(detected.lang);
-      const baseDisplay = PROVIDER_DISPLAY_LABELS[prov] || sanitizeAnivexaServerLabel(prov, prov);
-      const isSub = spec.type === 'sub';
-      const hasKnownLabel =
-        Boolean(spec.shortLabel) &&
-        spec.lang !== 'unknown' &&
-        !/^unknown$/i.test(spec.shortLabel.trim());
-      const item: AnivexaCategorizedItem = {
-        ...pickOriginalAudioMeta(matchEp),
-        id: `anivexa-${prov}-${audioKey}-${spec.lang}`,
-        name: isSub || !hasKnownLabel ? baseDisplay : `${baseDisplay} (${spec.shortLabel})`,
-        category: spec.category,
-        provider: `anivexa:${prov}:${audioKey}:${ep}:${spec.lang}`,
-        railwaySource: 'external',
-        type: spec.type,
-        lang: spec.lang,
-        playbackType: prov === 'animegg' || prov === 'animeheaven' ? 'mp4' : 'hls',
-        isAv: true,
-        status: 'ready',
-        tag: prov === 'animegg' || prov === 'animeheaven' ? 'MP4' : 'Backup HLS',
-        detectedLanguage: spec.lang,
-      };
-      pushToCat(spec.category, item);
-    }
-  }
-
-  const timedOutTasks: string[] = [];
-  if (multiLangWatchTasks.length > 0) {
-    let allSettled = false;
-    let watchTimer: ReturnType<typeof setTimeout> | null = null;
-    await Promise.race([
-      Promise.allSettled(multiLangWatchTasks).then(() => {
-        allSettled = true;
-      }),
-      new Promise<void>((resolve) => {
-        watchTimer = setTimeout(() => {
-          unpackTimedOut = true;
-          resolve();
-        }, 8000);
-      }),
-    ]).finally(() => {
-      if (watchTimer) clearTimeout(watchTimer);
-    });
-    if (!allSettled) {
-      unpackTimedOut = true;
-      taskNames.forEach((tName, idx) => {
-        if (!taskDone.has(idx)) {
-          timedOutTasks.push(tName);
-          incompleteProviders.add(`watch_timeout:${tName}`);
-        }
-      });
-      incompleteProviders.add('watch_tasks_timeout');
+      timedOutTasks.length = 0;
+      passResult = await processBundlesForId(targetAlId);
+      if (passResult.abortedByIdentity) return empty;
     }
   }
 
@@ -1182,7 +1226,7 @@ export async function discoverAnivexaServers(params: {
       failedBatches,
       timedOutTasks,
       completedTasks,
-      totalTasks: taskNames.length,
+      totalTasks,
       elapsedMs: Date.now() - discStart,
     },
   };

@@ -87,6 +87,112 @@ export function extractSeasonFromTitle(title?: string | null): number {
   return 1;
 }
 
+const FRANCHISE_STOPWORDS = new Set([
+  'the', 'of', 'no', 'wa', 'wo', 'ga', 'ni', 'de', 'to', 'and', 'or', 'in', 'on', 'at', 'for', 'by', 'with',
+  'a', 'an', 'season', 'seasons', 'part', 'parts', 'cour', 'cours', 'arc', 'hen', 'tv', 'movie', 'film',
+  'ova', 'ona', 'special', 'specials', 'final', 'next', 'generations', 'generation', 'chapter', 'chapters',
+  'episode', 'episodes', 'ep', 'new', 'series', 'edition', 'version', '1st', '2nd', '3rd', '4th', '5th',
+  'ii', 'iii', 'iv', 'vi', 'vii', 'viii', 'ix', 'x',
+]);
+
+const CROSSOVER_SPINOFF_RE =
+  /(?:\b(?:spin[\s-]?off|chibi|junior\s+high|rock\s+lee|konoha\s+gakuen|gakuen|sd\b|collab|collaboration|manner\s+eizou|picture\s+drama|recaps?|pv\b|cm\b|teaser|trailer)\b|[×x]\s*(?:ninku|toriko|mlb|pubg|shingeki|boruto|animegatari))/i;
+
+function extractCoreFranchiseTokens(rawTitle?: string | null): string[] {
+  const clean = sanitizeTitleText(String(rawTitle || ''))
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ');
+  return clean
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2 && !FRANCHISE_STOPWORDS.has(t) && !/^\d+$/.test(t));
+}
+
+export function isCrossoverOrSpinoffNoiseTitle(title?: string | null): boolean {
+  const s = sanitizeTitleText(String(title || '')).trim();
+  if (!s) return false;
+  return CROSSOVER_SPINOFF_RE.test(s);
+}
+
+export function sharesAnimeFranchiseAffinity(
+  baseTitles: Array<string | null | undefined>,
+  candidateTitles: Array<string | null | undefined>
+): boolean {
+  const cleanBases = baseTitles.map((t) => sanitizeTitleText(String(t || ''))).filter((t) => t.length >= 2);
+  const cleanCands = candidateTitles.map((t) => sanitizeTitleText(String(t || ''))).filter((t) => t.length >= 2);
+  if (cleanBases.length === 0 || cleanCands.length === 0) return true;
+
+  const baseTokens = new Set<string>();
+  const baseNorms: string[] = [];
+  for (const bt of cleanBases) {
+    for (const tok of extractCoreFranchiseTokens(bt)) baseTokens.add(tok);
+    const n = bt.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (n.length >= 3) baseNorms.push(n);
+  }
+
+  for (const ct of cleanCands) {
+    const cNorm = ct.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (cNorm.length >= 4 && baseNorms.some((bn) => bn.includes(cNorm) || cNorm.includes(bn))) {
+      return true;
+    }
+    const candTokens = extractCoreFranchiseTokens(ct);
+    const overlapCount = candTokens.filter((tok) => baseTokens.has(tok)).length;
+    if (overlapCount >= 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Distinguishes standalone successor/spin-off series within the same universe
+ * (e.g., Naruto vs Naruto: Shippuden vs Boruto: Naruto Next Generations)
+ * from true numbered/arc seasons of the SAME anime (e.g., Attack on Titan S1->S2, Demon Slayer arcs).
+ */
+export function isSeparateMainlineAnimeSeries(
+  baseTitles: Array<string | null | undefined>,
+  candidateTitles: Array<string | null | undefined>,
+  opts?: { baseEpisodes?: number; candEpisodes?: number }
+): boolean {
+  const joinNorm = (arr: Array<string | null | undefined>) =>
+    arr
+      .map((t) => sanitizeTitleText(String(t || '')).toLowerCase())
+      .filter(Boolean)
+      .join(' | ');
+
+  const baseJoined = joinNorm(baseTitles);
+  const candJoined = joinNorm(candidateTitles);
+  if (!baseJoined || !candJoined) return false;
+
+  if (candidateTitles.some((t) => isCrossoverOrSpinoffNoiseTitle(t))) {
+    return true;
+  }
+
+  const hasBorutoBase = /\bboruto\b|next\s+generations/i.test(baseJoined);
+  const hasBorutoCand = /\bboruto\b|next\s+generations/i.test(candJoined);
+  if (hasBorutoBase !== hasBorutoCand) return true;
+
+  const hasShippudenBase = /\bshipp?u+den\b/i.test(baseJoined);
+  const hasShippudenCand = /\bshipp?u+den\b/i.test(candJoined);
+  if (hasShippudenBase !== hasShippudenCand) return true;
+
+  // Two distinct multi-hundred-episode flagship series without Season N / Part N markers stay separate
+  const candHasSeasonOrPart =
+    /\b(?:season\s*\d+|part\s*\d+|cour\s*\d+|\d+(?:st|nd|rd|th)\s+season|final\s+season)\b/i.test(candJoined);
+  if (
+    !candHasSeasonOrPart &&
+    opts?.baseEpisodes &&
+    opts.baseEpisodes >= 100 &&
+    opts?.candEpisodes &&
+    opts.candEpisodes >= 100
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export function deriveCanonicalSeasonNumber(input: {
   explicitSeason?: number | null;
   titles?: Array<string | null | undefined>;
@@ -123,11 +229,19 @@ export function deriveCanonicalSeasonNumber(input: {
   if (relations.length > 0) {
     const prequels = relations.filter((r) => {
       if (!r || typeof r !== 'object') return false;
+      if (r.isSeparateSeries) return false;
       const relType = String(r.relationType || r.relation || '').trim().toUpperCase();
       if (relType !== 'PREQUEL') return false;
       const rFmt = normalizeAnimeFormat(r.format || r.type || r.mediaFormat || '');
       if (rFmt === 'MOVIE' || rFmt === 'SPECIAL' || rFmt === 'MUSIC' || rFmt === 'OVA') {
         return false;
+      }
+      const pTitles = [r.title, r.englishTitle, r.romajiTitle, r.nativeTitle].filter(Boolean);
+      if (input.titles && input.titles.length > 0 && pTitles.length > 0) {
+        if (!sharesAnimeFranchiseAffinity(input.titles, pTitles)) return false;
+        if (isSeparateMainlineAnimeSeries(input.titles, pTitles, { candEpisodes: Number(r.episodes) || undefined })) {
+          return false;
+        }
       }
       const rYear = Number(r.seasonYear ?? r.season_year ?? r.year);
       if (

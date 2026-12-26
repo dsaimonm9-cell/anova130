@@ -1,13 +1,13 @@
 // @ts-nocheck
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { api } from '../lib/api';
+import { api, getInstantLocalSuggestions } from '../lib/api';
 import { buildAnimeDetailRoute } from '../lib/animeNavigation';
-import { extractTitleMetadata, normalizeAnimeFormat } from '../lib/animeMatch';
-import { searchZanixAnime, mapZanixSummaryToAnime } from '../lib/zanixApi';
+import { extractTitleMetadata } from '../lib/animeMatch';
 import { AnimeCard } from '../components/AnimeCard';
+import { SearchResultDropdown } from '../components/SearchResultDropdown';
 import { RealLoaderOverlay } from '../components/RealLoaderOverlay';
-import { Search as SearchIcon, X, SlidersHorizontal, ArrowLeft, ArrowRight, Grid, Calendar, Film, CheckCircle2, Volume2, ArrowUpDown, ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
+import { Search as SearchIcon, X, SlidersHorizontal, ArrowLeft, ArrowRight, Grid, Calendar, Film, CheckCircle2, Volume2, ArrowUpDown, ChevronDown, Loader2 } from 'lucide-react';
 import { useAppStore } from '../store';
 
 let GENRES_LIST = [
@@ -158,7 +158,7 @@ export function Search() {
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedQuery(query);
-    }, 220);
+    }, 120);
     return () => clearTimeout(timer);
   }, [query]);
 
@@ -174,40 +174,26 @@ export function Search() {
 
     const seq = ++suggestionsSeqRef.current;
     const ctrl = new AbortController();
+    const instantHits = getInstantLocalSuggestions(q);
+    if (instantHits.length > 0) {
+      setSuggestions(instantHits);
+    }
     setSuggestionsLoading(true);
 
     const timer = setTimeout(() => {
-      Promise.all([
-        api.suggestions(q, ctrl.signal).catch(() => []),
-        searchZanixAnime(q, 1, ctrl.signal).catch(() => null),
-      ])
-        .then(([sugg, zanixRes]) => {
+      api.suggestions(q, ctrl.signal)
+        .then((sugg) => {
           if (ctrl.signal.aborted || seq !== suggestionsSeqRef.current) return;
-          const baseList = Array.isArray(sugg) ? [...sugg] : [];
-          const zanixList =
-            zanixRes?.success && Array.isArray(zanixRes.results)
-              ? zanixRes.results.slice(0, 6).map(mapZanixSummaryToAnime)
-              : [];
-          const seenKeys = new Set<string>(
-            baseList.map((item: any) =>
-              extractTitleMetadata(String(item?.title || ''), item?.type || item?.format).coreNormalized
-            ).filter(Boolean)
-          );
-          for (const z of zanixList) {
-            const zKey = extractTitleMetadata(String(z.title || ''), z.type || z.format).coreNormalized;
-            if (zKey && seenKeys.has(zKey)) continue;
-            if (zKey) seenKeys.add(zKey);
-            baseList.push(z);
-          }
-          setSuggestions(baseList.slice(0, 10));
+          const nextItems = Array.isArray(sugg) ? sugg : [];
+          setSuggestions(nextItems.length > 0 ? nextItems.slice(0, 10) : instantHits);
           setSuggestionsLoading(false);
         })
         .catch(() => {
           if (ctrl.signal.aborted || seq !== suggestionsSeqRef.current) return;
-          setSuggestions([]);
+          setSuggestions(instantHits);
           setSuggestionsLoading(false);
         });
-    }, 160);
+    }, 95);
 
     return () => {
       clearTimeout(timer);
@@ -282,27 +268,16 @@ export function Search() {
           }
         }
         
-        // Search existing providers AND Zanix in parallel when a keyword is entered
-        const shouldQueryZanix = Boolean(
-          searchKeyword &&
-            (!selectedLanguage || selectedLanguage === 'SUB' || selectedLanguage === 'DUB')
-        );
-        const [primaryRes, zanixSearchRes] = await Promise.all([
-          api.search(searchKeyword, page, {
-            type: filterType,
-            status: selectedStatus,
-            season: filterSeason,
-            year: filterYear,
-            genre: currentGenre || undefined,
-            language: selectedLanguage || undefined,
-            sort: selectedSort,
-            signal: controller.signal,
-          }),
-          shouldQueryZanix
-            ? searchZanixAnime(searchKeyword, page, controller.signal).catch(() => null)
-            : Promise.resolve(null),
-        ]);
-        let res = primaryRes;
+        let res = await api.search(searchKeyword, page, {
+          type: filterType,
+          status: selectedStatus,
+          season: filterSeason,
+          year: filterYear,
+          genre: currentGenre || undefined,
+          language: selectedLanguage || undefined,
+          sort: selectedSort,
+          signal: controller.signal,
+        });
 
         // Safety retry check once if database/network hiccupped on default parameters
         const isDefaultParams = (!searchKeyword || searchKeyword.toLowerCase() === 'all' || searchKeyword === '') && (!currentGenre && !filterType && !selectedStatus && !filterSeason && !filterYear && !selectedLanguage);
@@ -321,27 +296,8 @@ export function Search() {
 
         if (controller.signal.aborted || seq !== searchSeqRef.current) return;
 
-        if (res || (zanixSearchRes?.success && zanixSearchRes.results.length > 0)) {
-          const zanixMapped =
-            zanixSearchRes?.success && Array.isArray(zanixSearchRes.results)
-              ? zanixSearchRes.results
-                  .map(mapZanixSummaryToAnime)
-                  .filter((z) => {
-                    if (filterType) {
-                      const reqFmt = normalizeAnimeFormat(filterType) || filterType.toUpperCase();
-                      const zFmt = normalizeAnimeFormat(z.format || z.type) || String(z.format || z.type || 'TV').toUpperCase();
-                      if (reqFmt === 'TV') {
-                        if (zFmt !== 'TV') return false;
-                      } else if (zFmt !== reqFmt) {
-                        return false;
-                      }
-                    }
-                    if (selectedLanguage === 'SUB' && !z.subAvailable) return false;
-                    if (selectedLanguage === 'DUB' && !z.dubAvailable) return false;
-                    return true;
-                  })
-              : [];
-          let items = [...(res?.data || []), ...zanixMapped];
+        if (res) {
+          let items = [...(res?.data || [])];
 
           // Client-side Language Filtering (never drop AniList/directory cards when dubAvailable is unknown)
           if (selectedLanguage === 'SUB') {
@@ -691,101 +647,20 @@ export function Search() {
 
         {/* Floating instant live suggestions dropdown */}
         {suggestionsOpen && query.trim().length >= 2 && (
-          <div className="absolute top-full left-0 right-0 mt-2 bg-[#120d2b]/95 backdrop-blur-xl border border-purple-500/30 rounded-2xl shadow-2xl overflow-hidden z-50 animate-fadeIn">
-            <div className="px-4 py-2 border-b border-purple-500/15 flex items-center justify-between">
-              <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">Results</span>
-              {suggestionsLoading && <Loader2 size={13} className="text-[#a855f7] animate-spin" />}
-            </div>
-
-            {suggestionsLoading && suggestions.length === 0 ? (
-              <div className="py-8 flex flex-col items-center justify-center gap-2 text-xs text-gray-400">
-                <Loader2 size={20} className="text-[#a855f7] animate-spin" />
-                <span>Searching...</span>
-              </div>
-            ) : suggestions.length > 0 ? (
-              <div className="max-h-80 overflow-y-auto divide-y divide-purple-500/10">
-                {suggestions.map((s: any, i) => {
-                  const rawType = String(s.format || s.type || 'TV').toUpperCase();
-                  const badgeType =
-                    rawType === 'SERIES'
-                      ? 'TV'
-                      : rawType === 'TV_SHORT'
-                      ? 'SHORT'
-                      : ['TV', 'MOVIE', 'OVA', 'ONA', 'SPECIAL', 'MUSIC'].includes(rawType)
-                      ? rawType
-                      : 'TV';
-                  const hasSub = s.subAvailable === true || s.sub === true || Number(s.subCount) > 0 || Number(s.episodes?.sub) > 0;
-                  const hasDub = Boolean(s.dubAvailable === true || s.dub === true || Number(s.dub_count) > 0 || Number(s.dubCount) > 0 || Number(s.episodes?.dub) > 0);
-                  const trackLabel = hasSub && hasDub ? 'SUB / DUB' : hasDub ? 'DUB' : hasSub ? 'SUB' : '';
-                  const posterSrc = s.poster || (Array.isArray(s.posterCandidates) ? s.posterCandidates[0] : '') || s.image || '';
-                  return (
-                    <button
-                      key={`${s.id}-${i}`}
-                      type="button"
-                      onClick={() => {
-                        addSearchHistory(s.title);
-                        setQuery(s.title);
-                        setSuggestionsOpen(false);
-                        const detailRoute = buildAnimeDetailRoute(s);
-                        navigate(detailRoute.to, { state: detailRoute.state });
-                      }}
-                      className="w-full text-left px-4 py-2.5 hover:bg-[#1e1347] text-gray-200 hover:text-white transition-colors flex items-center gap-3 cursor-pointer"
-                    >
-                      <div className="w-9 h-12 rounded-lg shrink-0 bg-gradient-to-br from-[#161238] to-[#0a0d22] border border-purple-500/25 overflow-hidden relative flex items-center justify-center">
-                        <span className="text-[9px] font-black uppercase tracking-wider text-purple-300/80">
-                          {badgeType}
-                        </span>
-                        {posterSrc && (
-                          <img
-                            src={posterSrc}
-                            alt={s.title}
-                            referrerPolicy="no-referrer"
-                            decoding="async"
-                            onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
-                            className="absolute inset-0 w-full h-full object-cover"
-                            loading="lazy"
-                          />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 mb-0.5 flex-wrap">
-                          <span className="text-[9px] bg-[#a855f7]/20 text-[#a855f7] font-extrabold px-1.5 py-0.5 rounded tracking-wide uppercase shrink-0">
-                            {badgeType}
-                          </span>
-                          {s.year && (
-                            <span className="text-[10px] text-gray-400 font-semibold">{s.year}</span>
-                          )}
-                          {trackLabel && (
-                            <span className="text-[9px] bg-white/10 text-gray-300 font-bold px-1.5 py-0.5 rounded uppercase">
-                              {trackLabel}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-sm font-semibold text-white truncate">{s.title}</p>
-                        {(s.japaneseTitle || s.nativeTitle) && (s.japaneseTitle || s.nativeTitle) !== s.title && (
-                          <p className="text-[10px] text-gray-400 truncate">{s.japaneseTitle || s.nativeTitle}</p>
-                        )}
-                      </div>
-                      <ChevronRight size={15} className="text-gray-500 shrink-0" />
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="py-7 text-center text-sm font-semibold text-gray-400">
-                No results found
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => handleSearchSubmit()}
-              className="w-full py-2.5 px-4 bg-[#1a113b] hover:bg-[#231750] border-t border-purple-500/20 text-xs font-black uppercase tracking-wider text-[#00e5ff] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <span>More results</span>
-              <ChevronRight size={14} />
-            </button>
-          </div>
+          <SearchResultDropdown
+            items={suggestions}
+            loading={suggestionsLoading}
+            theme="purple"
+            className="absolute top-full left-0 right-0 mt-2 z-50 animate-fadeIn"
+            onSelect={(s) => {
+              addSearchHistory(s.title);
+              setQuery(s.title);
+              setSuggestionsOpen(false);
+              const detailRoute = buildAnimeDetailRoute(s);
+              navigate(detailRoute.to, { state: detailRoute.state });
+            }}
+            onMoreResults={() => handleSearchSubmit()}
+          />
         )}
       </form>
 
